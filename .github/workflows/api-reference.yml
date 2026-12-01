@@ -99,14 +99,14 @@ jobs:
           [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]] || { echo "::error::tag must be v<version>"; exit 1; }
           python3 -E -s -m tools.api_reference should-deploy --repository "$GITHUB_REPOSITORY" --version "${TAG#v}"
 
-      # WHY: The site lists the records from the index madr-check writes; the digest is madr-check 0.1.1, the same as
+      # WHY: The site lists the records from the index madr-check writes; the digest is madr-check 0.2.0, the same as
       # in decision-records.yml. The tool needs the .git of the checkout to resolve links and writes as the runner user.
       - name: Write the decision index
         if: hashFiles('repository/docs/decisions/*.md') != ''
         working-directory: repository
         run: |
           set -euo pipefail
-          image='ghcr.io/kdominic89/madr-check@sha256:933d050d1e8d7fa00b5b13191a26c19bf40fcbeb0e2a0c4e7e6384548a993a6d'
+          image='ghcr.io/kdominic89/madr-check@sha256:9a43142724a448422d145a1695ff6adbbb7a9fab665a70c2c62b37ed727ab854'
           docker run --rm --network none --user "$(id -u):$(id -g)" --volume "${PWD}:/work" \
             "${image}" index write --profile doka docs/decisions
 
