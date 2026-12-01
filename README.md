@@ -407,7 +407,7 @@ jobs:
 ### `decision-records.yml`
 
 Holds `docs/decisions` to the Doka MADR Enterprise Profile 1.0 with
-`madr-check` 0.1.1, run as the container image
+`madr-check` 0.2.0, run as the container image
 `ghcr.io/kdominic89/madr-check` pinned by digest, without network and on a
 read-only mount of the checkout: `validate --profile doka` checks every
 record, and `index check --profile doka` fails on a stale or partial generated
@@ -429,7 +429,7 @@ jobs:
 
 ### `architecture-document.yml`
 
-Holds `docs/architecture.md` to the code with `as-built-dotnet` 0.1.0, run as
+Holds `docs/architecture.md` to the code with `as-built-dotnet` 0.2.0, run as
 the container image `ghcr.io/kdominic89/as-built-dotnet` pinned by digest,
 without network. The job restores `solution` on the runner (`--locked-mode`
 unless `locked-mode` is `false`), because the checker tells a call into a
@@ -862,7 +862,7 @@ with a relative link that stays under `docs/`:
 
 A repository with decision records in `docs/decisions` links
 `decisions/README.md` exactly once, in the Explanation table. Before the
-build, `madr-check` 0.1.1, the same image as in `decision-records.yml`, writes
+build, `madr-check` 0.2.0, the same image as in `decision-records.yml`, writes
 `index.md` and `index.json` into the checkout with `index write --profile
 doka`; it fails when a record does not satisfy the profile. The site lists
 below that row first the index, then each record from `index.json` as

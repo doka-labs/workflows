@@ -12,6 +12,14 @@ entries stay under Unreleased.
 
 ## [Unreleased]
 
+### Changed
+
+- `decision-records.yml` and `api-reference.yml` run `madr-check` 0.2.0, and
+  `architecture-document.yml` runs `as-built-dotnet` 0.2.0. Both read
+  Markdown, HTML and paths through parsers, so a spelling of a link, anchor or
+  path that 0.1 passed can now be reported. `as-built` also ends a run on a
+  file or decisions directory it cannot read instead of treating it as empty.
+
 ## [0.6.2] - 2026-11-28
 
 ### Fixed
