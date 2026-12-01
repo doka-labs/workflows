@@ -133,7 +133,7 @@ The tool lives in `tools/dependency_audit/`.
 ### `workflow-lint.yml`
 
 Lints the calling repository's workflows and shell scripts: actionlint 1.7.12
-(checksum-verified), zizmor 1.32.0 (installed with `pip --require-hashes` from
+(checksum-verified), zizmor 1.33.1 (installed with `pip --require-hashes` from
 `tools/workflow_lint/zizmor-requirements.txt`, run `--offline`), and shellcheck
 from the runner image for every tracked `*.sh`. actionlint reads the caller's
 own `.github/actionlint.yaml`; a caller that uses `ubuntu-26.04`, the

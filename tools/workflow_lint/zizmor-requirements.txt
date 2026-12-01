@@ -1,9 +1,9 @@
 # Pinned installation input for zizmor in workflow-lint.yml. pip --require-hashes rejects any artifact whose digest
 # is not listed, so a substituted release fails the install instead of running.
-# WHY: 1.32.0 is the version MySql runs (eng/quality/zizmor-requirements.txt); 1.33.0 was published on the day this
-# pin was set and has no track record yet. The hashes are those PyPI lists for the 1.32.0 wheels for hosted Linux
-# x86_64 and Apple Silicon and Intel macOS. https://pypi.org/project/zizmor/1.32.0/#files
-zizmor==1.32.0 \
-    --hash=sha256:aa4b4e216321dd5cf202cd79fc83296468f0eed79d850cd65ac8187a6bbc5496 \
-    --hash=sha256:0a999c98015becd9f69919ce01febadfb1c2be9b8ec2ce9ef7eb13ff23ba8eba \
-    --hash=sha256:84a6acb975accc13408786a2bd274b572537ca19c933ebbc13e78f3988562071
+# WHY: 1.33.1 is the newest release; with --offline --persona=regular it reports the same results as 1.32.0 on this
+# repository and on the Doka repositories that call workflow-lint.yml. The hashes are those PyPI lists for the 1.33.1
+# wheels for hosted Linux x86_64 and Apple Silicon and Intel macOS. https://pypi.org/project/zizmor/1.33.1/#files
+zizmor==1.33.1 \
+    --hash=sha256:f4458e4d845075a2238aee01874d1fbab4e4ba3983d844415dcb4f7bcd61ee08 \
+    --hash=sha256:eaaeb5c4c4947fe4a29d69e90f45cd31bd68a7cb99f3171e4d32199761cb8aba \
+    --hash=sha256:49eb92a95347e7da58c3123e4d5b297dbb6fe8ecc328e9db68df14c08e25e151

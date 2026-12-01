@@ -19,6 +19,7 @@ entries stay under Unreleased.
   Markdown, HTML and paths through parsers, so a spelling of a link, anchor or
   path that 0.1 passed can now be reported. `as-built` also ends a run on a
   file or decisions directory it cannot read instead of treating it as empty.
+- `workflow-lint.yml` runs zizmor 1.33.1.
 
 ## [0.6.2] - 2026-11-28
 
