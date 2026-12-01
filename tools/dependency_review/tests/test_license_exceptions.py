@@ -1,3 +1,5 @@
+import contextlib
+import io
 import json
 import tempfile
 import unittest
@@ -213,11 +215,17 @@ class MainTests(unittest.TestCase):
             path.write_text(json.dumps(json.dumps([added("Microsoft.Data.SqlClient.SNI.runtime", "9.9.9")])),
                             encoding="utf-8")
 
+            errors = io.StringIO()
+
             # Act
-            code = check.main(["--changes", str(path), "--exceptions", APPROVED])
+            with contextlib.redirect_stderr(errors):
+                code = check.main(["--changes", str(path), "--exceptions", APPROVED])
 
         # Assert
-        self.assertEqual(1, code)
+        self.assertEqual(
+            (1, "::error::License exception requires consistent NuGet microsoft.data.sqlclient.sni.runtime 6.0.3 "
+                "metadata. Review license files before approving another version.\n"),
+            (code, errors.getvalue()))
 
 
 if __name__ == "__main__":

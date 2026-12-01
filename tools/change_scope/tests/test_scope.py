@@ -748,13 +748,20 @@ class GateCommandTests(unittest.TestCase):
 
     def test_missing_scope_output_fails(self):
         # Arrange
+        import contextlib
+        import io
+
         results = {"scope": {"result": "failure"}, "tests": {"result": "skipped"}}
+        errors = io.StringIO()
 
         # Act
-        code = self.run_gate(results, "", ["tests"])
+        with contextlib.redirect_stderr(errors):
+            code = self.run_gate(results, "", ["tests"])
 
         # Assert
-        self.assertEqual(1, code)
+        self.assertEqual(
+            (1, "::error::Unknown scope ''. scope ended with failure. tests ended with skipped.\n"),
+            (code, errors.getvalue()))
 
     def test_classify_without_base_is_full(self):
         # Arrange
