@@ -1,5 +1,7 @@
 import base64
+import contextlib
 import hashlib
+import io
 import json
 import os
 import shutil
@@ -1515,8 +1517,10 @@ class SymbolPendingTests(unittest.TestCase):
 
     def pending(self, package, served, published=False):
         verify, release, symbols, github = symbol_patches(served, published)
-        stream = __import__("io").StringIO()
+        stream = io.StringIO()
+        self.errors = io.StringIO()
         with verify, release, symbols, github, unittest.mock.patch("sys.stdout", stream), \
+                contextlib.redirect_stderr(self.errors), \
                 unittest.mock.patch.dict("os.environ", {"GITHUB_REPOSITORY": REPOSITORY}):
             code = cli_module().main(["symbol-pending", "--candidate", ".", "--package", package])
 
@@ -1548,7 +1552,8 @@ class SymbolPendingTests(unittest.TestCase):
         code, _ = self.pending("Other.1.0.0.snupkg", set())
 
         # Assert
-        self.assertNotEqual(0, code)
+        self.assertEqual((1, "::error::Other.1.0.0.snupkg is not a symbol package of the candidate.\n"),
+                         (code, self.errors.getvalue()))
 
 class UnusedVersionTests(unittest.TestCase):
     def test_present_version_is_reported(self):
@@ -1635,15 +1640,18 @@ class PublishCurrentDraftTests(unittest.TestCase):
         api = RecordingFakeApi({f"repos/{REPOSITORY}/releases": [self.release],
                                 f"repos/{REPOSITORY}/releases/latest": {"tag_name": "v1.0.0", "immutable": False}})
         mock = unittest.mock
+        errors = io.StringIO()
 
         # Act
         with mock.patch.dict(cli.os.environ, {"GITHUB_REPOSITORY": REPOSITORY}), \
                 mock.patch.object(cli, "GitHub", return_value=api), \
-                mock.patch.object(publication, "authorize", return_value=self.manifest):
+                mock.patch.object(publication, "authorize", return_value=self.manifest), \
+                contextlib.redirect_stderr(errors):
             result = cli.main(["recheck", "--root", str(self.root), "--candidate", str(self.root)])
 
         # Assert
-        self.assertEqual(1, result)
+        self.assertEqual((1, "::error::The current Latest release is not an immutable stable release.\n"),
+                         (result, errors.getvalue()))
         self.assertEqual([("GET", f"repos/{REPOSITORY}/releases?per_page=100&page=1"),
                           ("GET", f"repos/{REPOSITORY}/releases/latest")], api.calls)
 
@@ -1657,15 +1665,18 @@ class PublishCurrentDraftTests(unittest.TestCase):
             with self.subTest(case=case):
                 api = RecordingFakeApi({f"repos/{REPOSITORY}/releases": releases})
                 mock = unittest.mock
+                errors = io.StringIO()
 
                 # Act
                 with mock.patch.dict(cli.os.environ, {"GITHUB_REPOSITORY": REPOSITORY}), \
                         mock.patch.object(cli, "GitHub", return_value=api), \
-                        mock.patch.object(publication, "authorize", return_value=self.manifest):
+                        mock.patch.object(publication, "authorize", return_value=self.manifest), \
+                        contextlib.redirect_stderr(errors):
                     result = cli.main(["recheck", "--root", str(self.root), "--candidate", str(self.root)])
 
                 # Assert
-                self.assertEqual(1, result)
+                self.assertEqual((1, "::error::v1.2.3 is no longer a draft; nothing is pushed to nuget.org.\n"),
+                                 (result, errors.getvalue()))
                 self.assertEqual([("GET", f"repos/{REPOSITORY}/releases?per_page=100&page=1")], api.calls)
 
     def test_draft_changed_after_verification_is_not_published(self):
