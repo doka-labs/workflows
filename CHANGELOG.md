@@ -12,6 +12,8 @@ entries stay under Unreleased.
 
 ## [Unreleased]
 
+## [0.6.3] - 2026-12-01
+
 ### Changed
 
 - `decision-records.yml` and `api-reference.yml` run `madr-check` 0.2.0, and
