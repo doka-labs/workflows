@@ -118,6 +118,27 @@ class ClosureTests(unittest.TestCase):
         # Assert
         self.assertIn("Test or build tooling leaked", str(raised.exception))
 
+    def test_public_api_analyzer_in_the_graph_fails(self):
+        # Arrange
+        value = assets(["Doka.Core/1.2.3", "Microsoft.CodeAnalysis.PublicApiAnalyzers/5.0.0"])
+
+        # Act
+        with self.assertRaises(consumers.ConsumerError) as raised:
+            consumers.closure(value, "Doka.Core", "1.2.3", ["net10.0"])
+
+        # Assert
+        self.assertIn("microsoft.codeanalysis.publicapianalyzers", str(raised.exception))
+
+    def test_other_code_analysis_package_in_the_graph_passes(self):
+        # Arrange
+        value = assets(["Doka.Core/1.2.3", "Microsoft.CodeAnalysis.Common/5.0.0"])
+
+        # Act
+        resolved = consumers.closure(value, "Doka.Core", "1.2.3", ["net10.0"])
+
+        # Assert
+        self.assertIn(("microsoft.codeanalysis.common", "5.0.0"), resolved)
+
     def test_range_reference_fails(self):
         # Arrange
         value = assets(["Doka.Core/1.2.3"], {"Doka.Core": {"version": "[1.2.3, )"}})

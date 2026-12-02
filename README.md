@@ -195,6 +195,16 @@ workloads and qualification gates in `.github/release-policy.json`;
 duplicate keys, a regular file of at most 1 MiB, and `repository` equal to the
 repository of the run.
 
+`release.metadata` names the `authors` (a list, in nuspec order), the
+`license` (`{"type": "expression", "value": "<SPDX expression>"}` or
+`{"type": "file", "value": "<path in the package>"}`) and the `projectUrl`
+every release package must carry; the package check compares each package's
+nuspec with them. `release.packageRules` states for `tags`, `description`,
+`rootLicense` and `xmlDocumentation` whether the package check requires tags,
+an own description (not the SDK's `Package Description`), `LICENSE` at the
+package root and an XML documentation file next to every assembly under
+`lib/`; each rule is `true` or `false`, none has a default.
+
 The toolchain section has two package lists. Packages in `frameworkPackages`
 must belong to the line's framework major (EF Core of a major runs only on .NET
 of that major); `majorCeilingPackages` only keeps Dependabot below the next
@@ -372,9 +382,13 @@ changing files: `dotnet format <solution> style --severity warn
 
 Checks the packages of a pull request with the candidate's checks, without
 writing anything: package identity and source binding, exactly the packages
-of `release.packages`, Portable PDBs against their assemblies, the exact pin
+of `release.packages`, the authors, license and project URL of
+`release.metadata`, the rules switched on in `release.packageRules`, Portable
+PDBs against their assemblies, the exact pin
 between packages that share internals, an isolated consumer per package that
-must restore the exact bytes, and a validated SBOM per package. The caller's build job uploads every `.nupkg` and `.snupkg` as
+must restore the exact bytes without test tooling or
+`Microsoft.CodeAnalysis.PublicApiAnalyzers` in its graph, and a validated SBOM
+per package. The caller's build job uploads every `.nupkg` and `.snupkg` as
 one artifact and passes the packed version.
 Use a Linux x64 runner for the pinned SBOM tool. The symbol check runs with
 the SDK selected by the product's `global.json`.
@@ -634,8 +648,8 @@ between them:
    because a local file cannot be proven. The qualification records each validated archive with its
    SHA-256; a new candidate must match them, and candidates qualified before
    0.6.0 stay publishable.
-4. `release-candidate.yml`: checks package identity and source binding,
-   restores each package in an isolated consumer from the candidate bytes and
+4. `release-candidate.yml`: checks package identity, source binding and the
+   metadata and payload of `package-check.yml`, restores each package in an isolated consumer from the candidate bytes and
    requires the restored archives to be byte-identical, generates one SPDX 2.2
    SBOM per package from that consumer with `sbom-tool` 4.1.5 and validates it,
    verifies each Portable PDB against its assembly (`tools/NuGetSymbols`),

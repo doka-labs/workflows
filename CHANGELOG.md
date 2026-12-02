@@ -1,9 +1,10 @@
 # Changelog
 
-Versions follow Semantic Versioning: a major version changes a workflow input
-or output, a tool's command line, or the schema of a policy file
-(`.github/release-policy.json`, `.github/coverage-policy.json`). Callers pin a
-commit SHA with the version as a comment; Dependabot updates both.
+Versions follow Semantic Versioning: a major version (below 1.0.0 a minor
+version) changes a workflow input or output, a tool's command line, or the
+schema of a policy file (`.github/release-policy.json`,
+`.github/coverage-policy.json`). Callers pin a commit SHA with the version as
+a comment; Dependabot updates both.
 
 The first version is 0.1.0. A version is the SSH-signed tag `v<version>` on a
 commit of `main` whose Self Check passed on GitHub; `release.yml` publishes it
@@ -11,6 +12,24 @@ as an immutable GitHub release with the notes of its section. Until then its
 entries stay under Unreleased.
 
 ## [Unreleased]
+
+## [0.7.0] - 2026-12-02
+
+### Changed
+
+- `.github/release-policy.json` requires `release.metadata` with `authors`
+  (a list), `license` (type `expression` or `file` and its value) and
+  `projectUrl`, and `release.packageRules` with `tags`, `description`,
+  `rootLicense` and `xmlDocumentation`, each `true` or `false`. A policy
+  without both blocks fails validation; add them before updating to this
+  version.
+- `package-check.yml` and `release-candidate.yml` compare every package with
+  `release.metadata` and, for each rule set to `true`, require tags, an own
+  description (not the SDK's `Package Description`), `LICENSE` at the
+  package root or an XML documentation file next to every assembly under
+  `lib/`.
+- The isolated consumer rejects `Microsoft.CodeAnalysis.PublicApiAnalyzers`
+  in a package's dependency graph.
 
 ## [0.6.3] - 2026-12-01
 

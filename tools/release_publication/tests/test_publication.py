@@ -19,23 +19,37 @@ from tools.release_publication import nuget, packages, publication
 
 REPOSITORY = "doka-labs/Example"
 COMMIT = "a" * 40
+METADATA = {"authors": ["Dominic Kalkbrenner"], "license": {"type": "expression", "value": "MIT"},
+            "projectUrl": "https://doka-labs.github.io/Example/"}
+RULES = {"tags": True, "description": True, "rootLicense": True, "xmlDocumentation": True}
+NO_RULES = {"tags": False, "description": False, "rootLicense": False, "xmlDocumentation": False}
 
 
-def nuspec(package_id, version, *, commit=COMMIT, dependencies=(), symbols=False, readme=True):
+def nuspec(package_id, version, *, commit=COMMIT, dependencies=(), symbols=False, readme=True,
+           authors="Dominic Kalkbrenner", license_element='<license type="expression">MIT</license>',
+           project_url="https://doka-labs.github.io/Example/", description="Example package.", tags="example"):
     deps = "".join(f'<dependency id="{item}" version="[{version}]" />' for item in dependencies)
     package_type = '<packageTypes><packageType name="SymbolsPackage" /></packageTypes>' if symbols else ""
+    optional = "".join(f"<{name}>{value}</{name}>" for name, value in
+                       (("authors", authors), ("projectUrl", project_url), ("description", description),
+                        ("tags", tags)) if value is not None)
     return (f'<?xml version="1.0"?><package xmlns="http://schemas.microsoft.com/packaging/2013/05/nuspec.xsd">'
-            f"<metadata><id>{package_id}</id><version>{version}</version>"
-            f'<license type="expression">MIT</license>{"<readme>README.md</readme>" if readme else ""}'
+            f"<metadata><id>{package_id}</id><version>{version}</version>{optional}"
+            f'{license_element}{"<readme>README.md</readme>" if readme else ""}'
             f'<repository type="git" url="https://github.com/{REPOSITORY}" commit="{commit}" />{package_type}'
             f'<dependencies><group targetFramework="net10.0">{deps}</group></dependencies></metadata></package>')
 
 
-def write_package(directory, package_id, version="1.2.3", **options):
+def write_package(directory, package_id, version="1.2.3", *, license_file=True, documentation=True, **options):
     for suffix, symbols in (("nupkg", False), ("snupkg", True)):
         with zipfile.ZipFile(directory / f"{package_id}.{version}.{suffix}", "w") as archive:
             archive.writestr(f"{package_id}.nuspec", nuspec(package_id, version, symbols=symbols, **options))
             archive.writestr(f"lib/net10.0/{package_id}.{'pdb' if symbols else 'dll'}", b"payload")
+            if not symbols and license_file:
+                archive.writestr("LICENSE", b"MIT License")
+
+            if not symbols and documentation:
+                archive.writestr(f"lib/net10.0/{package_id}.xml", b"<doc />")
 
 
 class ReleaseNotesTests(unittest.TestCase):
@@ -111,12 +125,129 @@ class ReleaseNotesTests(unittest.TestCase):
         self.assertIn("no notes", str(raised.exception))
 
 
+def pack_library(directory, name, properties):
+    """Pack a real library and its symbol package with the SDK into directory/name."""
+    project = directory / "src" / name
+    project.mkdir(parents=True)
+    (directory / "LICENSE").write_text("MIT License\n", encoding="ascii")
+    (project / "README.md").write_text("# Probe\n", encoding="ascii")
+    (project / "Code.cs").write_text("/// <summary>Probe.</summary>\npublic static class Probe { }\n",
+                                     encoding="ascii")
+    settings = {"TargetFramework": "net10.0", "Version": "1.2.3", "IncludeSymbols": "true",
+                "SymbolPackageFormat": "snupkg", "RepositoryType": "git",
+                "RepositoryUrl": f"https://github.com/{REPOSITORY}", "RepositoryCommit": COMMIT,
+                "PublishRepositoryUrl": "true", "PackageReadmeFile": "README.md", **properties}
+    group = "".join(f"<{key}>{value}</{key}>" for key, value in settings.items() if value is not None)
+    (project / f"{name}.csproj").write_text(
+        f'<Project Sdk="Microsoft.NET.Sdk"><PropertyGroup>{group}</PropertyGroup><ItemGroup>'
+        '<None Include="../../LICENSE" Pack="true" PackagePath="/" />'
+        '<None Include="README.md" Pack="true" PackagePath="/" /></ItemGroup></Project>', encoding="ascii")
+    output = directory / name
+    result = subprocess.run(["dotnet", "pack", str(project), "-c", "Release", "-o", str(output), "-nologo"],
+                            capture_output=True, text=True, timeout=600, check=False)
+    if result.returncode:
+        raise AssertionError(result.stdout + result.stderr)
+
+    return output
+
+
+class PackedMetadataTests(unittest.TestCase):
+    """Runs the metadata checks against packages the SDK itself wrote, not hand-built archives."""
+
+    COMPLETE = {"Authors": "Dominic Kalkbrenner", "PackageLicenseExpression": "MIT",
+                "PackageProjectUrl": METADATA["projectUrl"], "Description": "Probe package.",
+                "PackageTags": "efcore;graph", "GenerateDocumentationFile": "true"}
+
+    @classmethod
+    def setUpClass(cls):
+        cls.directory = tempfile.TemporaryDirectory()
+        # WHY: On macOS the temp directory is reached through the /var -> /private/var symlink; resolve it once.
+        work = Path(cls.directory.name).resolve()
+        cls.complete = pack_library(work, "Probe.Complete", cls.COMPLETE)
+        cls.undocumented = pack_library(work, "Probe.Undocumented",
+                                        {**cls.COMPLETE, "GenerateDocumentationFile": None})
+        cls.defaults = pack_library(work, "Probe.Defaults",
+                                    {**cls.COMPLETE, "Authors": None, "Description": None, "PackageTags": None})
+        cls.untagged = pack_library(work, "Probe.Untagged", {**cls.COMPLETE, "PackageTags": None})
+        cls.two_authors = pack_library(work, "Probe.TwoAuthors",
+                                       {**cls.COMPLETE, "Authors": "Dominic Kalkbrenner;Jane Doe"})
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.directory.cleanup()
+
+    def test_sdk_package_with_complete_metadata_passes(self):
+        # Arrange
+        directory = self.complete
+
+        # Act
+        inventory = packages.inventory(directory, "1.2.3", REPOSITORY, COMMIT, ["net10.0"], METADATA, RULES)
+
+        # Assert
+        self.assertEqual(["Probe.Complete"], [item["id"] for item in inventory])
+
+    def test_sdk_package_without_documentation_file_fails(self):
+        # Arrange
+        directory = self.undocumented
+
+        # Act
+        with self.assertRaises(packages.PackageError) as raised:
+            packages.inventory(directory, "1.2.3", REPOSITORY, COMMIT, ["net10.0"], METADATA, RULES)
+
+        # Assert
+        self.assertIn("assemblies without XML documentation: lib/net10.0/Probe.Undocumented.dll",
+                      str(raised.exception))
+
+    def test_sdk_default_authors_fail_first(self):
+        # Arrange
+        directory = self.defaults
+
+        # Act
+        with self.assertRaises(packages.PackageError) as raised:
+            packages.inventory(directory, "1.2.3", REPOSITORY, COMMIT, ["net10.0"], METADATA, RULES)
+
+        # Assert
+        self.assertIn("names other authors than release.metadata.authors", str(raised.exception))
+
+    def test_sdk_defaults_for_description_and_tags_fail(self):
+        # Arrange
+        metadata = {**METADATA, "authors": ["Probe.Defaults"]}
+
+        # Act
+        with self.assertRaises(packages.PackageError) as raised:
+            packages.inventory(self.defaults, "1.2.3", REPOSITORY, COMMIT, ["net10.0"], metadata, RULES)
+
+        # Assert
+        self.assertIn("has no own description", str(raised.exception))
+
+    def test_sdk_package_with_two_authors_passes(self):
+        # Arrange
+        metadata = {**METADATA, "authors": ["Dominic Kalkbrenner", "Jane Doe"]}
+
+        # Act
+        inventory = packages.inventory(self.two_authors, "1.2.3", REPOSITORY, COMMIT, ["net10.0"], metadata, RULES)
+
+        # Assert
+        self.assertEqual(["Probe.TwoAuthors"], [item["id"] for item in inventory])
+
+    def test_sdk_package_without_tags_fails(self):
+        # Arrange
+        directory = self.untagged
+
+        # Act
+        with self.assertRaises(packages.PackageError) as raised:
+            packages.inventory(directory, "1.2.3", REPOSITORY, COMMIT, ["net10.0"], METADATA, RULES)
+
+        # Assert
+        self.assertIn("declares no tags", str(raised.exception))
+
+
 class PackageInventoryTests(unittest.TestCase):
-    def inventory(self, setup, commit=COMMIT):
+    def inventory(self, setup, commit=COMMIT, metadata=METADATA, rules=RULES):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             setup(root)
-            return packages.inventory(root, "1.2.3", REPOSITORY, commit, ["net10.0"])
+            return packages.inventory(root, "1.2.3", REPOSITORY, commit, ["net10.0"], metadata, rules)
 
     def test_packages_are_ordered_by_dependency(self):
         # Arrange
@@ -167,6 +298,223 @@ class PackageInventoryTests(unittest.TestCase):
         # Assert
         self.assertIn("declares no readme", str(raised.exception))
 
+    def test_package_with_policy_metadata_passes(self):
+        # Arrange
+        def setup(root):
+            write_package(root, "Doka.Core", tags="graph efcore")
+
+        # Act
+        inventory = self.inventory(setup)
+
+        # Assert
+        self.assertEqual(["Doka.Core"], [item["id"] for item in inventory])
+
+    def test_metadata_other_than_the_policy_fails(self):
+        cases = (
+            ({"authors": "Doka.Core"}, "names other authors than release.metadata.authors"),
+            ({"authors": None}, "names other authors than release.metadata.authors"),
+            ({"license_element": '<license type="expression">Apache-2.0</license>'},
+             "declares another license than release.metadata.license"),
+            ({"license_element": '<license type="file">LICENSE</license>'},
+             "declares another license than release.metadata.license"),
+            ({"license_element": ""}, "declares another license than release.metadata.license"),
+            ({"project_url": "https://doka-labs.github.io/Other/"},
+             "names another project URL than release.metadata.projectUrl"),
+            ({"project_url": None}, "names another project URL than release.metadata.projectUrl"),
+        )
+        for options, message in cases:
+            with self.subTest(options=options):
+                # Arrange
+                def setup(root):
+                    write_package(root, "Doka.Core", **options)
+
+                # Act
+                with self.assertRaises(packages.PackageError) as raised:
+                    self.inventory(setup)
+
+                # Assert
+                self.assertIn(message, str(raised.exception))
+
+    def test_two_authors_in_policy_order_pass(self):
+        # Arrange
+        metadata = {**METADATA, "authors": ["Dominic Kalkbrenner", "Jane Doe"]}
+
+        def setup(root):
+            write_package(root, "Doka.Core", authors="Dominic Kalkbrenner,Jane Doe")
+
+        # Act
+        inventory = self.inventory(setup, metadata=metadata)
+
+        # Assert
+        self.assertEqual(["Doka.Core"], [item["id"] for item in inventory])
+
+    def test_authors_in_other_order_or_incomplete_fail(self):
+        for authors in ("Jane Doe,Dominic Kalkbrenner", "Dominic Kalkbrenner", "Dominic Kalkbrenner;Jane Doe"):
+            with self.subTest(authors=authors):
+                # Arrange
+                metadata = {**METADATA, "authors": ["Dominic Kalkbrenner", "Jane Doe"]}
+
+                def setup(root):
+                    write_package(root, "Doka.Core", authors=authors)
+
+                # Act
+                with self.assertRaises(packages.PackageError) as raised:
+                    self.inventory(setup, metadata=metadata)
+
+                # Assert
+                self.assertIn("names other authors than release.metadata.authors", str(raised.exception))
+
+    def test_license_file_named_by_the_policy_passes(self):
+        # Arrange
+        metadata = {**METADATA, "license": {"type": "file", "value": "LICENSE.txt"}}
+
+        def setup(root):
+            write_package(root, "Doka.Core", license_element='<license type="file">LICENSE.txt</license>')
+            with zipfile.ZipFile(root / "Doka.Core.1.2.3.nupkg", "a") as archive:
+                archive.writestr("LICENSE.txt", b"Custom license")
+
+        # Act
+        inventory = self.inventory(setup, metadata=metadata)
+
+        # Assert
+        self.assertEqual(["Doka.Core"], [item["id"] for item in inventory])
+
+    def test_license_file_missing_from_the_package_fails(self):
+        # Arrange
+        metadata = {**METADATA, "license": {"type": "file", "value": "LICENSE.txt"}}
+
+        def setup(root):
+            write_package(root, "Doka.Core", license_element='<license type="file">LICENSE.txt</license>')
+
+        # Act
+        with self.assertRaises(packages.PackageError) as raised:
+            self.inventory(setup, metadata=metadata)
+
+        # Assert
+        self.assertIn("does not contain its license file LICENSE.txt", str(raised.exception))
+
+    def test_switched_off_rules_skip_their_checks(self):
+        # Arrange
+        def setup(root):
+            write_package(root, "Doka.Core", tags=None, description="Package Description", license_file=False,
+                          documentation=False)
+
+        # Act
+        inventory = self.inventory(setup, rules=NO_RULES)
+
+        # Assert
+        self.assertEqual(["Doka.Core"], [item["id"] for item in inventory])
+
+    def test_each_switched_on_rule_checks_alone(self):
+        cases = (("tags", "declares no tags"), ("description", "has no own description"),
+                 ("rootLicense", "does not contain LICENSE at its root"),
+                 ("xmlDocumentation", "assemblies without XML documentation"))
+        for rule, message in cases:
+            with self.subTest(rule=rule):
+                # Arrange
+                def setup(root):
+                    write_package(root, "Doka.Core", tags=None, description="Package Description",
+                                  license_file=False, documentation=False)
+
+                # Act
+                with self.assertRaises(packages.PackageError) as raised:
+                    self.inventory(setup, rules={**NO_RULES, rule: True})
+
+                # Assert
+                self.assertIn(message, str(raised.exception))
+
+    def test_switched_off_rules_keep_the_policy_metadata_checks(self):
+        # Arrange
+        def setup(root):
+            write_package(root, "Doka.Core", project_url="https://doka-labs.github.io/Other/")
+
+        # Act
+        with self.assertRaises(packages.PackageError) as raised:
+            self.inventory(setup, rules=NO_RULES)
+
+        # Assert
+        self.assertIn("names another project URL than release.metadata.projectUrl", str(raised.exception))
+
+    def test_sdk_default_or_missing_description_fails(self):
+        for description in ("Package Description", "", "  ", None):
+            with self.subTest(description=description):
+                # Arrange
+                def setup(root):
+                    write_package(root, "Doka.Core", description=description)
+
+                # Act
+                with self.assertRaises(packages.PackageError) as raised:
+                    self.inventory(setup)
+
+                # Assert
+                self.assertIn("has no own description", str(raised.exception))
+
+    def test_missing_or_blank_tags_fail(self):
+        for tags in (None, "", "   "):
+            with self.subTest(tags=tags):
+                # Arrange
+                def setup(root):
+                    write_package(root, "Doka.Core", tags=tags)
+
+                # Act
+                with self.assertRaises(packages.PackageError) as raised:
+                    self.inventory(setup)
+
+                # Assert
+                self.assertIn("declares no tags", str(raised.exception))
+
+    def test_package_without_license_file_fails(self):
+        # Arrange
+        def setup(root):
+            write_package(root, "Doka.Core", license_file=False)
+
+        # Act
+        with self.assertRaises(packages.PackageError) as raised:
+            self.inventory(setup)
+
+        # Assert
+        self.assertIn("does not contain LICENSE at its root", str(raised.exception))
+
+    def test_license_file_below_the_root_fails(self):
+        # Arrange
+        def setup(root):
+            write_package(root, "Doka.Core", license_file=False)
+            with zipfile.ZipFile(root / "Doka.Core.1.2.3.nupkg", "a") as archive:
+                archive.writestr("docs/LICENSE", b"MIT License")
+
+        # Act
+        with self.assertRaises(packages.PackageError) as raised:
+            self.inventory(setup)
+
+        # Assert
+        self.assertIn("does not contain LICENSE at its root", str(raised.exception))
+
+    def test_assembly_without_xml_documentation_fails(self):
+        # Arrange
+        def setup(root):
+            write_package(root, "Doka.Core", documentation=False)
+
+        # Act
+        with self.assertRaises(packages.PackageError) as raised:
+            self.inventory(setup)
+
+        # Assert
+        self.assertIn("assemblies without XML documentation: lib/net10.0/Doka.Core.dll", str(raised.exception))
+
+    def test_second_framework_assembly_without_xml_documentation_fails(self):
+        # Arrange
+        def setup(root):
+            write_package(root, "Doka.Core")
+            with zipfile.ZipFile(root / "Doka.Core.1.2.3.nupkg", "a") as archive:
+                archive.writestr("lib/net11.0/Doka.Core.dll", b"payload")
+
+        # Act
+        with self.assertRaises(packages.PackageError) as raised:
+            self.inventory(setup)
+
+        # Assert
+        self.assertIn("lib/net11.0/Doka.Core.dll", str(raised.exception))
+
     def test_unsafe_archive_path_fails(self):
         # Arrange
         def setup(root):
@@ -215,7 +563,7 @@ class NuGetTests(unittest.TestCase):
         self.directory = tempfile.TemporaryDirectory()
         self.root = Path(self.directory.name)
         write_package(self.root, "Doka.Core")
-        self.inventory = packages.inventory(self.root, "1.2.3", REPOSITORY, COMMIT, ["net10.0"])
+        self.inventory = packages.inventory(self.root, "1.2.3", REPOSITORY, COMMIT, ["net10.0"], METADATA, RULES)
         self.url = "https://api.nuget.org/v3-flatcontainer/doka.core/1.2.3/doka.core.1.2.3.nupkg"
 
     def tearDown(self):
@@ -537,7 +885,7 @@ SBOM = {"spdxVersion": "SPDX-2.3", "name": "Doka.Core"}
 
 def candidate_directory(root):
     write_package(root, "Doka.Core")
-    inventory = packages.inventory(root, "1.2.3", REPOSITORY, COMMIT, ["net10.0"])
+    inventory = packages.inventory(root, "1.2.3", REPOSITORY, COMMIT, ["net10.0"], METADATA, RULES)
     (root / "Doka.Core.spdx.json").write_text(json.dumps(SBOM), encoding="ascii")
     probes = [{"package": "Doka.Core.1.2.3.nupkg", "url": "u", "checksum": "c", "pdb": "p", "sha256": "s"}]
     (root / publication.PROBES).write_text(json.dumps({"schemaVersion": 1, "probes": probes}), encoding="ascii")

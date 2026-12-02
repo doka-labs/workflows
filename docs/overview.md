@@ -124,7 +124,7 @@ flowchart TB
   accDescr: Which steps read the release policy from protected main and which read the checkout's copy.
   policy[".github/release-policy.json"]
   policy --> lines["lines<br/>sourceRef, role, packageMajor,<br/>channel, upstreamStage, state"]
-  policy --> release["release<br/>workflowPath, environment, packages"]
+  policy --> release["release<br/>workflowPath, environment, packages,<br/>metadata: authors, license, projectUrl,<br/>packageRules: tags, description, rootLicense, xmlDocumentation"]
   policy --> toolchain["toolchain<br/>frameworkPackages, majorCeilingPackages,<br/>coherentGroups, lockfiles, versionPrefix, coupling"]
   policy --> workloads["workloads<br/>id, workflow, requiredJobs, timeoutMinutes"]
   policy --> qualification["qualification<br/>gates (protected-check, candidate-produced),<br/>testResults.skips"]
@@ -357,7 +357,7 @@ flowchart TB
   c2 --> c3["per package: isolated consumer restores it from<br/>a feed of the candidate packages only,<br/>restored archives byte-identical to the candidate,<br/>no test or build tooling in the graph"]
   c3 --> c4["per package: SPDX 2.2 SBOM from that consumer,<br/>validated by sbom-tool, exact dependency closure,<br/>describes exactly the candidate archive"]
   c4 --> c5["exact pin where a package grants internals,<br/>Portable PDBs match their assemblies,<br/>symbol probes derived (tools/NuGetSymbols)"]
-  c5 --> c6["packages bound to repository and commit,<br/>exactly release.packages, versions unused,<br/>write candidate.json"]
+  c5 --> c6["packages bound to repository and commit,<br/>exactly release.packages, release.metadata and packageRules,<br/>versions unused, write candidate.json"]
   c6 --> c7[("attest SLSA provenance<br/>packages and candidate.json")]
   c7 --> c8[("artifact release-candidate-&lt;version&gt;-attempt-&lt;n&gt;<br/>candidate.json, release notes, symbol probes,<br/>sboms.json; named in the job's outputs")]
   c8 --> c9["Stage job: rebuild the candidate from this artifact<br/>and the packages artifact, every digest as attested;<br/>draft created if missing, title, notes and<br/>prerelease flag equal; one stage per version at a time;<br/>every uploaded asset must equal the candidate<br/>(hashed when GitHub reports no digest) and is never<br/>deleted; only empty starter assets are deleted;<br/>candidate.json last; waits up to 30 x 10 s until GitHub<br/>lists a new draft"]

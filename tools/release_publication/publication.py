@@ -270,7 +270,8 @@ def check_packages(policy: dict, root: Path, directory: Path, version: str, repo
     from tools.release_lines.toolchain import target_frameworks
 
     inventory = packages.inventory(directory, version, repository, commit,
-                                   target_frameworks(root, policy["toolchain"]["coupling"]))
+                                   target_frameworks(root, policy["toolchain"]["coupling"]),
+                                   policy["release"]["metadata"], policy["release"]["packageRules"])
     require({item["id"] for item in inventory} == set(policy["release"]["packages"]),
             "The built packages differ from release.packages of the release policy.")
     symbols = read_json(probes)["probes"]

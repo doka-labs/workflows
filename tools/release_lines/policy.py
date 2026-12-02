@@ -23,7 +23,10 @@ AUTHORITY_REF = "refs/heads/main"
 MAX_POLICY_BYTES = 1024 * 1024
 POLICY_FIELDS = {"schemaVersion", "revision", "repository", "authorityRef", "release", "toolchain", "lines",
                  "workloads", "qualification"}
-RELEASE_FIELDS = {"workflowPath", "environment", "packages"}
+RELEASE_FIELDS = {"workflowPath", "environment", "packages", "metadata", "packageRules"}
+METADATA_FIELDS = {"authors", "license", "projectUrl"}
+LICENSE_FIELDS = {"type", "value"}
+PACKAGE_RULE_FIELDS = {"tags", "description", "rootLicense", "xmlDocumentation"}
 TOOLCHAIN_FIELDS = {"frameworkPackages", "majorCeilingPackages", "coherentGroups", "lockfiles", "expectedLockfiles",
                     "versionPrefix", "coupling"}
 LINE_FIELDS = {"sourceRef", "role", "packageMajor", "channel", "upstreamStage", "state"}
@@ -46,6 +49,11 @@ PACKAGE_PATTERN = re.compile(r"[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*(?:\.\*)?\Z")
 RELATIVE_PATTERN = re.compile(r"[A-Za-z0-9_.*/-]+\Z")
 SHA1 = re.compile(r"[0-9a-f]{40}\Z")
 SHA256 = re.compile(r"[0-9a-f]{64}\Z")
+# WHY: An SPDX identifier or a flat AND/OR/WITH expression, the form PackageLicenseExpression takes for the
+# family's packages; https://learn.microsoft.com/nuget/reference/msbuild-targets
+LICENSE_EXPRESSION = re.compile(r"[A-Za-z0-9.+-]+(?: (?:AND|OR|WITH) [A-Za-z0-9.+-]+)*\Z")
+LICENSE_FILE = re.compile(r"[A-Za-z0-9_-][A-Za-z0-9_.-]*(?:/[A-Za-z0-9_-][A-Za-z0-9_.-]*)*\Z")
+PROJECT_URL = re.compile(r"https://[A-Za-z0-9.-]+(?:/[A-Za-z0-9._~%/-]*)?\Z")
 
 
 class PolicyError(RuntimeError):
@@ -297,6 +305,41 @@ def _qualification(value: Any) -> None:
         projects.add(project)
 
 
+def _author(value: Any) -> bool:
+    """Accept one single-line author name that survives the nuspec's comma-separated list."""
+    # WHY: pack writes the semicolon-separated Authors property as a comma-separated <authors> list (measured
+    # with SDK 11.0.100), so a comma inside one name could not be told apart from two names.
+    return (isinstance(value, str) and bool(value) and value == value.strip() and len(value) <= 256
+            and "," not in value and ";" not in value and all(ord(character) >= 32 for character in value))
+
+
+def _metadata(value: Any) -> None:
+    """Validate the package metadata every release package must carry."""
+    metadata = _object(value, METADATA_FIELDS, "Release metadata")
+    authors = metadata["authors"]
+    if (not isinstance(authors, list) or not authors or not all(_author(author) for author in authors)
+            or len(set(authors)) != len(authors)):
+        raise PolicyError("Release metadata authors must be a list of distinct single-line names without commas "
+                          "or semicolons, each of at most 256 characters.")
+
+    license_value = _object(metadata["license"], LICENSE_FIELDS, "Release metadata license")
+    kind = _choice(license_value["type"], ("expression", "file"), "Release metadata license type")
+    pattern = LICENSE_EXPRESSION if kind == "expression" else LICENSE_FILE
+    if not isinstance(license_value["value"], str) or pattern.fullmatch(license_value["value"]) is None:
+        raise PolicyError("Release metadata license value must be an SPDX license expression for type expression "
+                          "or a relative path inside the package for type file.")
+
+    if not isinstance(metadata["projectUrl"], str) or PROJECT_URL.fullmatch(metadata["projectUrl"]) is None:
+        raise PolicyError("Release metadata projectUrl must be an https URL.")
+
+
+def _package_rules(value: Any) -> None:
+    """Require every package rule to be stated as true or false."""
+    rules = _object(value, PACKAGE_RULE_FIELDS, "Release packageRules")
+    if any(type(rule) is not bool for rule in rules.values()):
+        raise PolicyError("Release packageRules must be true or false.")
+
+
 def validate_policy(value: Any, *, repository: str | None = None) -> dict:
     """Validate a complete policy; with `repository`, also require that it belongs to that repository."""
     policy = _object(value, POLICY_FIELDS, "Release policy")
@@ -325,6 +368,8 @@ def validate_policy(value: Any, *, repository: str | None = None) -> dict:
     # WHY: The package IDs let the preflight prove the version unused on nuget.org before the long test runs
     # (NestedSet's check_unused_version) and let the candidate reject unexpected packages.
     _strings(release["packages"], re.compile(r"[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*\Z"), "Release packages")
+    _metadata(release["metadata"])
+    _package_rules(release["packageRules"])
 
     _toolchain(policy["toolchain"])
     _lines(policy["lines"])

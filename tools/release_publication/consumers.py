@@ -24,8 +24,10 @@ from tools.release_publication import packages
 NUGET_SOURCE = "https://api.nuget.org/v3/index.json"
 MANIFEST_PATH = Path("_manifest/spdx_2.2/manifest.spdx.json")
 # WHY: Test and build tooling must never appear in the dependency graph of a shipped package (NestedSet's rule).
+# The public API analyzer belongs to the build only: PrivateAssets="all" keeps it out of the package.
 FORBIDDEN_PREFIXES = ("xunit", "nunit", "mstest", "testcontainers", "coverlet", "benchmarkdotnet")
-FORBIDDEN_PACKAGES = {"microsoft.net.test.sdk", "microsoft.sbom.dotnettool", "sbom.tool"}
+FORBIDDEN_PACKAGES = {"microsoft.net.test.sdk", "microsoft.sbom.dotnettool", "sbom.tool",
+                      "microsoft.codeanalysis.publicapianalyzers"}
 # WHY: Producer settings in the environment can redirect restore output or repair the package graph; the consumer
 # restores only its candidate (NestedSet's list).
 REDIRECTING_VARIABLES = ("ArtifactsPath", "UseArtifactsOutput", "BaseIntermediateOutputPath", "BaseOutputPath",
