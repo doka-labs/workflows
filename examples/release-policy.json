@@ -6,7 +6,18 @@
   "release": {
     "workflowPath": ".github/workflows/release-candidate.yml",
     "environment": "nuget",
-    "packages": ["Doka.Example", "Doka.Example.Extensions"]
+    "packages": ["Doka.Example", "Doka.Example.Extensions"],
+    "metadata": {
+      "authors": ["Dominic Kalkbrenner"],
+      "license": {"type": "expression", "value": "MIT"},
+      "projectUrl": "https://doka-labs.github.io/Example/"
+    },
+    "packageRules": {
+      "tags": true,
+      "description": true,
+      "rootLicense": true,
+      "xmlDocumentation": true
+    }
   },
   "toolchain": {
     "frameworkPackages": ["Microsoft.EntityFrameworkCore", "Microsoft.EntityFrameworkCore.*"],

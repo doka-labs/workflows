@@ -1,7 +1,10 @@
-"""Generic checks of release candidate packages: archive safety, identity, source binding and symbols.
+"""Generic checks of release candidate packages: archive safety, identity, source binding, symbols and metadata.
 
-Product rules (allowed dependencies, payload layout, dependency ranges) stay
-in the product repository's own qualification jobs.
+The descriptive metadata comes from `release.metadata` of the release policy;
+`release.packageRules` switches the checks for tags, an own description,
+`LICENSE` at the root and the XML documentation of the assemblies on or off.
+Other product rules (allowed dependencies, further payload layout, dependency
+ranges) stay in the product repository's own qualification jobs.
 """
 
 from __future__ import annotations
@@ -86,7 +89,45 @@ def nuspec(entries: dict[str, bytes]) -> ElementTree.Element:
     return records[0]
 
 
-def inventory(directory: Path, version: str, repository: str, commit: str, frameworks: list[str]) -> list[dict]:
+def check_metadata(record: ElementTree.Element, entries: dict[str, bytes], name: str, metadata: dict,
+                   rules: dict) -> None:
+    """Check one primary package against release.metadata and the switched-on release.packageRules."""
+    # WHY: pack writes the semicolon-separated Authors property as a comma-separated <authors> list (measured
+    # with SDK 11.0.100).
+    authors = [author.strip() for author in (record.findtext("{*}authors") or "").split(",")]
+    require(authors == metadata["authors"], f"{name} names other authors than release.metadata.authors.")
+    license_node = record.find("{*}license")
+    expected = metadata["license"]
+    require(license_node is not None and license_node.get("type") == expected["type"]
+            and license_node.text == expected["value"],
+            f"{name} declares another license than release.metadata.license.")
+    require(expected["type"] != "file" or expected["value"] in entries,
+            f"{name} does not contain its license file {expected['value']}.")
+    require(record.findtext("{*}projectUrl") == metadata["projectUrl"],
+            f"{name} names another project URL than release.metadata.projectUrl.")
+    # WHY: pack writes "Package Description" when Description is unset and omits <tags> without PackageTags
+    # (measured with SDK 11.0.100); https://learn.microsoft.com/nuget/reference/msbuild-targets
+    if rules["description"]:
+        description = (record.findtext("{*}description") or "").strip()
+        require(bool(description) and description != "Package Description", f"{name} has no own description.")
+
+    if rules["tags"]:
+        require(bool((record.findtext("{*}tags") or "").split()), f"{name} declares no tags.")
+
+    if rules["rootLicense"]:
+        require("LICENSE" in entries, f"{name} does not contain LICENSE at its root.")
+
+    if rules["xmlDocumentation"]:
+        # WHY: Without GenerateDocumentationFile pack ships the assembly without its XML documentation, so
+        # consumers see no IntelliSense text (measured with SDK 11.0.100).
+        assemblies = [entry for entry in entries
+                      if re.fullmatch(r"lib/[^/]+/[^/]+\.dll", entry, flags=re.IGNORECASE)]
+        missing = sorted(entry for entry in assemblies if entry[:-4] + ".xml" not in entries)
+        require(not missing, f"{name} has assemblies without XML documentation: {', '.join(missing)}.")
+
+
+def inventory(directory: Path, version: str, repository: str, commit: str, frameworks: list[str],
+              release_metadata: dict, package_rules: dict) -> list[dict]:
     """Check every primary and symbol package of a candidate and return their identities."""
     require(directory.is_dir() and not directory.is_symlink(), f"{directory} is not a package directory.")
     files = sorted(path for path in directory.iterdir() if path.suffix in (".nupkg", ".snupkg"))
@@ -113,9 +154,7 @@ def inventory(directory: Path, version: str, repository: str, commit: str, frame
                     and source.get("commit") == commit, f"{label} is not bound to {repository} at {commit}.")
 
         require(record.findtext("{*}readme") is not None, f"{primary.name} declares no readme.")
-        license_node = record.find("{*}license")
-        require(license_node is not None and license_node.get("type") in ("expression", "file"),
-                f"{primary.name} declares no license.")
+        check_metadata(record, primary_entries, primary.name, release_metadata, package_rules)
         symbol_type = nuspec(symbol_entries).find("{*}packageTypes/{*}packageType[@name='SymbolsPackage']")
         require(symbol_type is not None, f"{symbols.name} does not declare the SymbolsPackage type.")
         groups = [group.get("targetFramework") for group in record.findall("{*}dependencies/{*}group")]

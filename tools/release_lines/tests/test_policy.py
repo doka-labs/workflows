@@ -49,6 +49,161 @@ class ValidatePolicyTests(unittest.TestCase):
         # Assert
         self.assertIn("exactly these fields", str(raised.exception))
 
+    def test_policy_without_release_metadata_fails(self):
+        for field in ("metadata", "packageRules"):
+            with self.subTest(field=field):
+                # Arrange
+                value = example()
+                del value["release"][field]
+
+                # Act
+                with self.assertRaises(policy.PolicyError) as raised:
+                    policy.validate_policy(value)
+
+                # Assert
+                self.assertIn("Release must contain exactly these fields", str(raised.exception))
+
+    def test_release_metadata_with_unknown_field_fails(self):
+        # Arrange
+        value = example()
+        value["release"]["metadata"]["copyright"] = "Copyright (c) 2026"
+
+        # Act
+        with self.assertRaises(policy.PolicyError) as raised:
+            policy.validate_policy(value)
+
+        # Assert
+        self.assertIn("Release metadata must contain exactly these fields", str(raised.exception))
+
+    def test_two_authors_in_order_pass(self):
+        # Arrange
+        value = example()
+        value["release"]["metadata"]["authors"] = ["Dominic Kalkbrenner", "J\u00f6rg M\u00fcller"]
+
+        # Act
+        validated = policy.validate_policy(value)
+
+        # Assert
+        self.assertEqual(["Dominic Kalkbrenner", "J\u00f6rg M\u00fcller"], validated["release"]["metadata"]["authors"])
+
+    def test_invalid_authors_fail(self):
+        cases = ("Dominic Kalkbrenner", [], [""], [" Dominic Kalkbrenner"], ["Dominic\nKalkbrenner"],
+                 ["Kalkbrenner, Dominic"], ["Dominic;Jane"], ["Dominic Kalkbrenner", "Dominic Kalkbrenner"], [7])
+        for authors in cases:
+            with self.subTest(authors=authors):
+                # Arrange
+                value = example()
+                value["release"]["metadata"]["authors"] = authors
+
+                # Act
+                with self.assertRaises(policy.PolicyError) as raised:
+                    policy.validate_policy(value)
+
+                # Assert
+                self.assertIn("authors must be a list of distinct single-line names", str(raised.exception))
+
+    def test_valid_licenses_pass(self):
+        cases = ({"type": "expression", "value": "MIT OR Apache-2.0"}, {"type": "file", "value": "LICENSE.txt"},
+                 {"type": "file", "value": "docs/LICENSE.md"})
+        for license_value in cases:
+            with self.subTest(license=license_value):
+                # Arrange
+                value = example()
+                value["release"]["metadata"]["license"] = license_value
+
+                # Act
+                validated = policy.validate_policy(value)
+
+                # Assert
+                self.assertEqual(license_value, validated["release"]["metadata"]["license"])
+
+    def test_invalid_license_values_fail(self):
+        cases = ({"type": "expression", "value": ""}, {"type": "expression", "value": "MIT  OR Apache-2.0"},
+                 {"type": "expression", "value": "MIT or Apache-2.0"}, {"type": "expression", "value": "(MIT)"},
+                 {"type": "file", "value": "../LICENSE"}, {"type": "file", "value": "/LICENSE"},
+                 {"type": "file", "value": "docs\\LICENSE"}, {"type": "file", "value": None})
+        for license_value in cases:
+            with self.subTest(license=license_value):
+                # Arrange
+                value = example()
+                value["release"]["metadata"]["license"] = license_value
+
+                # Act
+                with self.assertRaises(policy.PolicyError) as raised:
+                    policy.validate_policy(value)
+
+                # Assert
+                self.assertIn("license value must be an SPDX license expression", str(raised.exception))
+
+    def test_unknown_license_type_fails(self):
+        # Arrange
+        value = example()
+        value["release"]["metadata"]["license"] = {"type": "url", "value": "https://example.com/license"}
+
+        # Act
+        with self.assertRaises(policy.PolicyError) as raised:
+            policy.validate_policy(value)
+
+        # Assert
+        self.assertIn("license type must be one of: expression, file", str(raised.exception))
+
+    def test_project_url_other_than_https_fails(self):
+        for url in ("http://doka-labs.github.io/Example/", "https://", "doka-labs.github.io/Example/", ""):
+            with self.subTest(url=url):
+                # Arrange
+                value = example()
+                value["release"]["metadata"]["projectUrl"] = url
+
+                # Act
+                with self.assertRaises(policy.PolicyError) as raised:
+                    policy.validate_policy(value)
+
+                # Assert
+                self.assertIn("projectUrl must be an https URL", str(raised.exception))
+
+    def test_package_rules_switched_off_pass(self):
+        # Arrange
+        value = example()
+        value["release"]["packageRules"] = {"tags": False, "description": False, "rootLicense": False,
+                                            "xmlDocumentation": False}
+
+        # Act
+        validated = policy.validate_policy(value)
+
+        # Assert
+        self.assertFalse(any(validated["release"]["packageRules"].values()))
+
+    def test_package_rule_other_than_a_boolean_fails(self):
+        for rule in (1, "true", None):
+            with self.subTest(rule=rule):
+                # Arrange
+                value = example()
+                value["release"]["packageRules"]["tags"] = rule
+
+                # Act
+                with self.assertRaises(policy.PolicyError) as raised:
+                    policy.validate_policy(value)
+
+                # Assert
+                self.assertIn("packageRules must be true or false", str(raised.exception))
+
+    def test_package_rules_with_missing_or_unknown_rule_fail(self):
+        for change in ("missing", "unknown"):
+            with self.subTest(change=change):
+                # Arrange
+                value = example()
+                if change == "missing":
+                    del value["release"]["packageRules"]["xmlDocumentation"]
+                else:
+                    value["release"]["packageRules"]["icon"] = True
+
+                # Act
+                with self.assertRaises(policy.PolicyError) as raised:
+                    policy.validate_policy(value)
+
+                # Assert
+                self.assertIn("Release packageRules must contain exactly these fields", str(raised.exception))
+
     def test_maintenance_ref_must_match_major(self):
         # Arrange
         value = example()

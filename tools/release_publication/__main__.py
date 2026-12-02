@@ -167,7 +167,8 @@ def main(argv: list[str] | None = None) -> int:
 
             inventory = packages.inventory(args.packages.resolve(), args.version, environment["GITHUB_REPOSITORY"],
                                            environment["GITHUB_SHA"],
-                                           target_frameworks(root, policy["toolchain"]["coupling"]))
+                                           target_frameworks(root, policy["toolchain"]["coupling"]),
+                                           policy["release"]["metadata"], policy["release"]["packageRules"])
             result = consumers.generate(args.packages.resolve(), inventory, args.version, args.tool.resolve(),
                                         root / "global.json", environment["GITHUB_REPOSITORY"], args.supplier,
                                         args.output.resolve())
