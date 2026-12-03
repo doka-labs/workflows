@@ -655,5 +655,62 @@ class ScaledPollTests(unittest.TestCase):
         self.assertLess(clock.now, 300)
 
 
+def previous_schema(value):
+    del value["release"]["metadata"]
+    del value["release"]["packageRules"]
+
+
+class PullRequestAuthorityTests(unittest.TestCase):
+    def test_previous_schema_on_main_yields_the_requested_sections(self):
+        # Arrange
+        api = FakeApi(base_routes(policy_bytes(previous_schema)))
+
+        # Act
+        authority = coordinator.observe_pull_request_authority(api, REPOSITORY, ("lines", "qualification"))
+
+        # Assert
+        self.assertEqual((MAIN, {"repository", "lines", "qualification"}),
+                         (authority["commit"], set(authority["policy"])))
+
+    def test_previous_schema_on_main_fails_the_complete_authority(self):
+        # Arrange
+        api = FakeApi(base_routes(policy_bytes(previous_schema)))
+
+        # Act
+        with self.assertRaises(GitHubError) as raised:
+            coordinator.observe_authority(api, REPOSITORY)
+
+        # Assert
+        self.assertEqual("policy_invalid", raised.exception.code)
+
+    def test_invalid_line_on_main_fails(self):
+        # Arrange
+        api = FakeApi(base_routes(policy_bytes(lambda value: value["lines"][0].update(state="retired"))))
+
+        # Act
+        with self.assertRaises(GitHubError) as raised:
+            coordinator.observe_pull_request_authority(api, REPOSITORY, ("lines",))
+
+        # Assert
+        self.assertEqual("policy_invalid", raised.exception.code)
+        self.assertIn("Release policy on main is invalid", str(raised.exception))
+
+    def test_missing_policy_on_main_is_none_only_when_allowed(self):
+        # Arrange
+        routes = base_routes()
+        routes[("GET", f"repos/{REPOSITORY}/contents/.github/release-policy.json")] = GitHubError(
+            "missing", code="github_http_error", http_status=404)
+
+        # Act
+        allowed = coordinator.observe_pull_request_authority(FakeApi(routes), REPOSITORY, ("lines",),
+                                                             allow_missing=True)
+        with self.assertRaises(GitHubError) as raised:
+            coordinator.observe_pull_request_authority(FakeApi(routes), REPOSITORY, ("lines",))
+
+        # Assert
+        self.assertIsNone(allowed["policy"])
+        self.assertEqual(404, raised.exception.http_status)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -807,5 +807,56 @@ class EvaluateTests(unittest.TestCase):
         self.assertEqual(root, run.call_args.kwargs["cwd"])
 
 
+class PullRequestCommandAuthorityTests(unittest.TestCase):
+    """The pull request commands read main's policy of the previous schema while the checkout has the new one."""
+
+    def setUp(self):
+        from tools.release_lines.tests import test_coordinator
+
+        self.coordinator = test_coordinator
+        self.api = test_coordinator.FakeApi(test_coordinator.base_routes(
+            test_coordinator.policy_bytes(test_coordinator.previous_schema)))
+
+    def test_policy_check_accepts_the_base_line_of_main_in_the_previous_schema(self):
+        # Arrange
+        from tools.release_lines import __main__ as cli
+
+        root = Path(tempfile.mkdtemp())
+        (root / ".github").mkdir()
+        (root / ".github" / "release-policy.json").write_bytes(self.coordinator.policy_bytes())
+        (root / ".github" / "dependabot-template.yml").write_text("template\n", encoding="ascii")
+        (root / ".github" / "dependabot.yml").write_text("rendered\n", encoding="ascii")
+
+        # Act
+        with patch.object(cli, "GitHub", return_value=self.api), \
+                patch.object(cli.toolchain, "check", return_value={}), \
+                patch.object(cli.dependabot, "render", return_value="rendered\n"):
+            code = main(["check", "--root", str(root), "--repository", self.coordinator.REPOSITORY, "--line",
+                         "refs/heads/main", "--pull-request"])
+
+        # Assert
+        self.assertEqual(0, code)
+
+    def test_pr_qualification_takes_lines_and_gates_of_main_in_the_previous_schema(self):
+        # Arrange
+        from tools.release_lines import __main__ as cli
+
+        root = Path(tempfile.mkdtemp())
+        event = root / "event.json"
+        event.write_text("{}", encoding="utf-8")
+        environment = {"GITHUB_REPOSITORY": self.coordinator.REPOSITORY, "GITHUB_EVENT_PATH": str(event)}
+
+        # Act
+        with patch.dict(cli.os.environ, environment, clear=True), \
+                patch.object(cli, "GitHub", return_value=self.api), \
+                patch.object(cli.qualification, "pr_predicate", return_value=(TREE, {})) as predicate, \
+                patch.object(cli.attestation, "tree_subject", return_value=root / "subject"):
+            code = main(["pr-qualification", "--root", str(root), "--output", str(root)])
+
+        # Assert
+        self.assertEqual(0, code)
+        self.assertEqual({"repository", "lines", "qualification"}, set(predicate.call_args.args[1]))
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -2569,12 +2569,19 @@ class PreTagReportTests(unittest.TestCase):
 
 
 class PackageCheckCommandTests(unittest.TestCase):
-    def test_pull_request_packages_get_the_candidate_checks_without_writes(self):
+    def test_pull_request_packages_are_checked_against_the_checkout_policy_without_writes(self):
         # Arrange
         from tools.release_publication import __main__ as cli
 
         mock = unittest.mock
         root = Path(tempfile.mkdtemp())
+        # WHY: The pull request brings a package that main's policy does not list yet; no API route exists, so
+        # reading main's policy would fail the command.
+        checkout = json.loads((Path(__file__).resolve().parents[3] / "examples" / "release-policy.json")
+                              .read_text(encoding="utf-8"))
+        checkout["release"]["packages"].append("Doka.Added")
+        (root / ".github").mkdir()
+        (root / ".github" / "release-policy.json").write_text(json.dumps(checkout), encoding="utf-8")
         inventory = [{"id": "Doka.Core"}]
         api = RecordingFakeApi({})
         environment = {"GITHUB_REPOSITORY": REPOSITORY, "GITHUB_SHA": COMMIT}
@@ -2582,7 +2589,6 @@ class PackageCheckCommandTests(unittest.TestCase):
         # Act
         with mock.patch.dict(cli.os.environ, environment, clear=True), \
                 mock.patch.object(cli, "GitHub", return_value=api), \
-                mock.patch.object(cli, "observe_authority", return_value={"policy": {"release": {}}}), \
                 mock.patch.object(publication, "check_packages", return_value=(inventory, [])) as check, \
                 mock.patch.object(cli.consumers, "generate", return_value={"Doka.Core": "ok"}) as generate:
             code = cli.main(["package-check", "--root", str(root), "--version", "1.2.3-ci.5", "--packages",
@@ -2591,6 +2597,7 @@ class PackageCheckCommandTests(unittest.TestCase):
 
         # Assert
         self.assertEqual(0, code)
+        self.assertEqual(checkout, check.call_args.args[0])
         self.assertEqual(("1.2.3-ci.5", REPOSITORY, COMMIT), check.call_args.args[3:6])
         self.assertEqual(inventory, generate.call_args.args[1])
         self.assertEqual([], api.calls)

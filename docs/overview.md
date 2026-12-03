@@ -116,7 +116,12 @@ flowchart LR
 `main` through the API whenever a step grants something (dispatch, admission,
 publication). The pull request check takes the allowed base lines from that
 copy on `main` and checks the toolchain and `dependabot.yml` against the
-checkout's own copy, so a pull request can change the policy.
+checkout's own copy, so a pull request can change the policy. The pull request
+attestation takes its gates from `main` as well. Both read and validate only
+`lines` and `qualification` there, so a pull request that brings the policy
+to a new schema passes its own checks while `main` still has the old one. The
+pull request package check uses the checkout's copy; the candidate repeats it
+against `main`.
 
 ```mermaid
 flowchart TB

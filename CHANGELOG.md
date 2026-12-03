@@ -13,6 +13,24 @@ entries stay under Unreleased.
 
 ## [Unreleased]
 
+## [0.7.1] - 2026-12-03
+
+### Fixed
+
+- A pull request that updated a caller to 0.7.0 failed
+  `release-policy-check.yml` and `package-check.yml` with "Release policy on
+  main is invalid": both validated the whole policy on `main`, which still
+  lacked `release.metadata` and `release.packageRules`, and 0.6 rejected the
+  two blocks in the pull request itself. The advice of 0.7.0 to add them
+  before updating could not be followed. The policy check and the pull
+  request attestation now read and validate only `lines` and `qualification`
+  on `main`, so the base line and the gates still come from `main`.
+- `package-check.yml` checked a pull request's packages against `main`'s
+  `release.packages` and metadata, so a pull request that added or removed a
+  package could never pass. It now uses the release policy of the checkout,
+  which the policy check of the same pull request validates; the release
+  candidate repeats the package checks against `main` before publication.
+
 ## [0.7.0] - 2026-12-02
 
 ### Changed
