@@ -4,7 +4,10 @@ name: Release Qualification
 # the release policy on main, the commit's tree carries a pull request
 # qualification, the candidate's own gate jobs succeeded in this run, and the
 # test results of every test project are complete. It attests the frozen line
-# snapshot and the qualification for the commit's tree.
+# snapshot and the qualification for the commit's tree. Given the coverage
+# evidence of this run's coverage gate, it checks that the evidence is this
+# candidate's, writes the quality evidence and binds both files by digest in
+# the attested qualification.
 
 on:
   workflow_call:
@@ -29,6 +32,12 @@ on:
         description: MSBuild configuration in which the archives were packed.
         type: string
         default: Release
+      coverage-evidence-artifact:
+        description: >-
+          Name of this run's artifact with coverage-evidence.json, the evidence-artifact output of
+          coverage-gate.yml; required when .github/quality-dashboard.json enables the dashboard.
+        type: string
+        default: ''
       runs-on:
         description: GitHub-hosted Linux runner label for the qualification job.
         type: string
@@ -39,6 +48,9 @@ on:
       tree:
         description: Git tree ID of the qualified commit.
         value: ${{ jobs.qualify.outputs.tree }}
+      evidence-artifact:
+        description: Name of this run's artifact with the qualified evidence files; empty without evidence.
+        value: ${{ jobs.qualify.outputs.evidence-artifact }}
 
 permissions:
   contents: read
@@ -59,6 +71,7 @@ jobs:
     timeout-minutes: 45
     outputs:
       tree: ${{ steps.qualify.outputs.tree }}
+      evidence-artifact: ${{ steps.artifact.outputs.name }}
 
     steps:
       # WHY: Release verification denies attestations signed on self-hosted runners. Use the same runner contract
@@ -119,6 +132,13 @@ jobs:
           name: ${{ inputs.packages-artifact }}
           path: ${{ runner.temp }}/packages
 
+      - name: Download this run's coverage evidence
+        if: inputs.coverage-evidence-artifact != ''
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ${{ inputs.coverage-evidence-artifact }}
+          path: ${{ runner.temp }}/coverage-evidence
+
       - name: Qualify the candidate
         id: qualify
         working-directory: .workflows
@@ -127,11 +147,21 @@ jobs:
           VERSION: ${{ inputs.version }}
           QUALIFICATION_ONLY: ${{ inputs.qualification-only }}
           PACK_CONFIGURATION: ${{ inputs.pack-configuration }}
-        run: >-
-          python3 -E -s -m tools.release_lines qualify --root "$GITHUB_WORKSPACE/repository"
-          --version "$VERSION" --qualification-only "$QUALIFICATION_ONLY"
-          --trx "$RUNNER_TEMP/test-results" --output "$RUNNER_TEMP/qualification"
-          --packages "$RUNNER_TEMP/packages" --pack-configuration "$PACK_CONFIGURATION"
+          COVERAGE_EVIDENCE_ARTIFACT: ${{ inputs.coverage-evidence-artifact }}
+          # WHY: The qualification accepts only evidence measured by the tools of this workflow's own commit, the
+          # values the coverage gate wrote into it.
+          # https://docs.github.com/en/actions/reference/workflows-and-actions/contexts#job-context
+          EVIDENCE_WORKFLOW_REPOSITORY: ${{ job.workflow_repository }}
+          EVIDENCE_WORKFLOW_SHA: ${{ job.workflow_sha }}
+        run: |
+          arguments=()
+          if [ -n "$COVERAGE_EVIDENCE_ARTIFACT" ]; then
+            arguments+=(--coverage-evidence "$RUNNER_TEMP/coverage-evidence/coverage-evidence.json")
+          fi
+          python3 -E -s -m tools.release_lines qualify --root "$GITHUB_WORKSPACE/repository" \
+            --version "$VERSION" --qualification-only "$QUALIFICATION_ONLY" \
+            --trx "$RUNNER_TEMP/test-results" --output "$RUNNER_TEMP/qualification" \
+            --packages "$RUNNER_TEMP/packages" --pack-configuration "$PACK_CONFIGURATION" "${arguments[@]}"
 
       - name: Attest the release-line snapshot
         uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
@@ -146,3 +176,28 @@ jobs:
           subject-path: ${{ steps.qualify.outputs.subject }}
           predicate-type: https://github.com/doka-labs/workflows/blob/main/docs/predicates/release-qualification-v1.md
           predicate-path: ${{ runner.temp }}/qualification/qualification.json
+
+      # WHY: The candidate job runs on another runner and must stage exactly the files this qualification attested
+      # by digest. upload-artifact "will fail if an artifact for the given name already exists" and artifacts of
+      # earlier attempts stay in the run, so the name holds the attempt; a caller can qualify in several jobs of
+      # one run, so it also holds "the check run ID of the current job". The caller takes the name from this job's
+      # outputs.
+      # https://github.com/actions/upload-artifact/blob/main/README.md
+      # https://docs.github.com/en/actions/reference/workflows-and-actions/contexts#job-context
+      - name: Name the evidence artifact
+        if: steps.qualify.outputs.evidence == 'true'
+        id: artifact
+        env:
+          ATTEMPT: ${{ github.run_attempt }}
+          CHECK_RUN: ${{ job.check_run_id }}
+        run: echo "name=quality-qualified-evidence-$ATTEMPT-$CHECK_RUN" >> "$GITHUB_OUTPUT"
+
+      - name: Hand the qualified evidence to the candidate job
+        if: steps.qualify.outputs.evidence == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ steps.artifact.outputs.name }}
+          path: |
+            ${{ runner.temp }}/qualification/evidence/coverage-evidence.json
+            ${{ runner.temp }}/qualification/evidence/quality-evidence.json
+          if-no-files-found: error

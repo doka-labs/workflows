@@ -5,7 +5,8 @@ name: Release Candidate
 # consumer from the candidate bytes, derives one SBOM per package from that
 # consumer, derives the symbol-server probes, attests build provenance and the
 # SBOMs, and stores everything as assets of a draft release. A draft does not
-# expire and stays out of public view.
+# expire and stays out of public view. Evidence files the qualification
+# attested become assets of the candidate too.
 
 on:
   workflow_call:
@@ -23,6 +24,12 @@ on:
         type: string
         # WHY: The supplier NestedSet names in its SBOMs.
         default: Doka Labs
+      evidence-artifact:
+        description: >-
+          Name of this run's artifact with the qualified evidence files, the evidence-artifact output of
+          release-qualification.yml; empty without evidence.
+        type: string
+        default: ''
       runs-on:
         description: GitHub-hosted Linux x64 runner label.
         type: string
@@ -88,6 +95,13 @@ jobs:
           name: ${{ inputs.packages-artifact }}
           path: ${{ runner.temp }}/packages
 
+      - name: Download the qualified evidence
+        if: inputs.evidence-artifact != ''
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ${{ inputs.evidence-artifact }}
+          path: ${{ runner.temp }}/evidence
+
       # WHY: sbom-tool 4.1.5 is the release NestedSet runs and the newest release; the self-contained binary needs
       # no tool installation, and the digest is the one GitHub reports for the release asset.
       # https://github.com/microsoft/sbom-tool/releases/tag/v4.1.5
@@ -131,10 +145,19 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           VERSION: ${{ inputs.version }}
-        run: >-
-          python3 -E -s -m tools.release_publication candidate --root "$GITHUB_WORKSPACE/repository"
-          --version "$VERSION" --packages "$RUNNER_TEMP/packages" --probes "$RUNNER_TEMP/symbol-probes.json"
-          --output "$RUNNER_TEMP/candidate" --handoff "$RUNNER_TEMP/sbom-handoff/sboms.json"
+          EVIDENCE_ARTIFACT: ${{ inputs.evidence-artifact }}
+        run: |
+          # WHY: The candidate takes the evidence files only when the caller names their artifact; whether the
+          # qualification attested any is read from its attestation, so a missing artifact fails the candidate
+          # instead of dropping the evidence.
+          arguments=()
+          if [ -n "$EVIDENCE_ARTIFACT" ]; then
+            arguments+=(--evidence "$RUNNER_TEMP/evidence")
+          fi
+          python3 -E -s -m tools.release_publication candidate --root "$GITHUB_WORKSPACE/repository" \
+            --version "$VERSION" --packages "$RUNNER_TEMP/packages" --probes "$RUNNER_TEMP/symbol-probes.json" \
+            --output "$RUNNER_TEMP/candidate" --handoff "$RUNNER_TEMP/sbom-handoff/sboms.json" \
+            --evidence-handoff "$RUNNER_TEMP/evidence-handoff/evidence.json" "${arguments[@]}"
 
       - name: Attest build provenance of the packages and the manifest
         uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
@@ -168,6 +191,7 @@ jobs:
             ${{ runner.temp }}/candidate/release-notes.md
             ${{ runner.temp }}/candidate/symbol-probes.json
             ${{ runner.temp }}/sbom-handoff/sboms.json
+            ${{ runner.temp }}/evidence-handoff/evidence.json
           if-no-files-found: error
     outputs:
       packages: ${{ steps.candidate.outputs.packages }}

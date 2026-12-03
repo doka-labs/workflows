@@ -68,6 +68,8 @@ def main(argv: list[str] | None = None) -> int:
     qualify.add_argument("--packages", type=Path, required=True, help="Directory with the packed release archives.")
     qualify.add_argument("--pack-configuration", default="Release", help="MSBuild configuration of the pack.")
     qualify.add_argument("--output", type=Path, required=True)
+    qualify.add_argument("--coverage-evidence", type=Path,
+                         help="coverage-evidence.json of this run's coverage gate; bound to the qualification.")
     coordinate = commands.add_parser("coordinate", help="Dispatch a workload on active lines besides main.")
     coordinate.add_argument("--workload", required=True)
     coordinate.add_argument("--output", type=Path, required=True)
@@ -127,7 +129,10 @@ def main(argv: list[str] | None = None) -> int:
                                             qualification_only=args.qualification_only == "true",
                                             trx_dir=args.trx.resolve(), output=args.output.resolve(),
                                             package_dir=args.packages.resolve(),
-                                            pack_configuration=args.pack_configuration)
+                                            pack_configuration=args.pack_configuration,
+                                            coverage_path=args.coverage_evidence.resolve()
+                                            if args.coverage_evidence is not None else None)
+            _write_output(environment.get("GITHUB_OUTPUT"), "evidence", "true" if summary["evidence"] else "false")
             _write_output(environment.get("GITHUB_OUTPUT"), "subject", summary["subject"])
             _write_output(environment.get("GITHUB_OUTPUT"), "tree", summary["tree"])
             print(json.dumps(summary, indent=2, sort_keys=True))

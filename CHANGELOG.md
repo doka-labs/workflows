@@ -13,6 +13,74 @@ entries stay under Unreleased.
 
 ## [Unreleased]
 
+## [0.8.0] - 2026-12-03
+
+### Changed
+
+- **Breaking:** `.github/coverage-policy.json` requires the fields `patch` and
+  `regression`. Each is `null` (the value is only reported) or an object of
+  numbers (the threshold holds). Add both fields in the pull request that
+  updates the pin; that pull request passes, because the gate requires only
+  the previous fields on the base branch.
+- `coverage-gate.yml` holds a pull request to the thresholds its base branch
+  already declares: the floors of existing assemblies and critical classes,
+  `evidenceMaxAgeSeconds` and `patch` come from the protected base branch,
+  while the entries stay the pull request's. Before, a pull request could
+  lower the floors it was checked against.
+- **Breaking:** the caller of `api-reference.yml` grants
+  `attestations: read`. The workflow has a new first job that names the tags
+  to build; a release that does not own the site also builds the owner's
+  site when the owner has a dashboard.
+- `coverage-policy.json` with a repeated JSON name is rejected; before, the
+  last value silently won.
+- A report with a line number below 1 is rejected.
+
+### Added
+
+- `coverage-gate.yml` writes `coverage-evidence.json` (identity, report
+  digests, enforced policy, measured lines, findings) and uploads it as the
+  artifact named by the new output `evidence-artifact`. The new input
+  `release-version` marks the measurement of a release candidate.
+- `python3 -m tools.coverage` runs the gate as a package, with the new
+  options `--base-repository`, `--base-ref`, `--evidence-out`,
+  `--repository-root`, `--context` and `--release-version`.
+
+- `release-qualification.yml` takes the coverage evidence of the run
+  (input `coverage-evidence-artifact`), checks that it is the candidate's
+  (repository, commit, tree, version, run, tool commit, passed gate, the
+  policy of the checkout), writes `quality-evidence.json` with the test and
+  gate results, and names both files with their SHA-256 in the new field
+  `evidence` of the `release-qualification-v1` predicate. Its new output
+  `evidence-artifact` names the artifact with both files.
+- `release-candidate.yml` takes that artifact (input `evidence-artifact`),
+  lists both files in the new field `evidence` of `candidate.json` and
+  stages them as release assets. Publication accepts them only with the
+  digests the qualification attested and only as evidence of the same
+  commit, tree, version and line.
+- `.github/quality-dashboard.json` (`schemaVersion`, `enabled`,
+  `includePrereleases`, `publishSourceText`) enables the quality dashboard
+  of a repository. With `enabled: true` a candidate qualifies only with
+  coverage evidence. Without the file nothing changes: the predicate and
+  the manifest keep their earlier form.
+- The predicate documentation lists the `packageValidation` fields added in
+  0.6.0 and states when a field may be added to a predicate.
+
+- `api-reference.yml` adds the quality dashboard to the site of a repository
+  that enables it: pages for coverage, history, source, tests, gates and
+  provenance, drawn with a vendored Apache ECharts 6.1.0, plus three badges.
+  The data comes from the evidence assets of all releases, each verified
+  against the attested candidate manifest.
+- `coverage-gate.yml` measures the patch coverage of a pull request (the
+  lines it adds) and enforces `patch` of the coverage policy.
+- `release-qualification.yml` compares the candidate's coverage with the
+  previous release of its line and enforces `regression`.
+
+### Fixed
+
+- The coverage gate ended with a Python traceback instead of a diagnosis for
+  a report whose `hits`, `number` or `timestamp` is not a number and for a
+  release policy without `release.packages`.
+
 ## [0.7.1] - 2026-12-03
 
 ### Fixed

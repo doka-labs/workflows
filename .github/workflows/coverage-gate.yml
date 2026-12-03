@@ -2,7 +2,9 @@ name: Coverage Gate
 
 # Merges the Cobertura reports of this run and enforces the thresholds of the
 # caller's .github/coverage-policy.json: per assembly and per critical class,
-# every shipped assembly measured, no empty report.
+# every shipped assembly measured, no empty report. On a pull request the
+# thresholds the base branch already declares come from the base branch. The
+# measurement and its evaluation are uploaded as coverage evidence.
 
 on:
   workflow_call:
@@ -15,12 +17,20 @@ on:
         description: Optional absolute checkout paths from other report-producing jobs, one per line.
         type: string
         default: ''
+      release-version:
+        description: Candidate package version when a release run measures its candidate; empty otherwise.
+        type: string
+        default: ''
       runs-on:
         description: Runner label with Python 3 and Bash installed.
         type: string
         # WHY: The newest generally available GitHub-hosted Ubuntu image.
         # https://github.com/actions/runner-images/issues/14747
         default: ubuntu-26.04
+    outputs:
+      evidence-artifact:
+        description: Name of this run's artifact that holds coverage-evidence.json.
+        value: ${{ jobs.gate.outputs.evidence-artifact }}
 
 permissions:
   contents: read
@@ -35,6 +45,8 @@ jobs:
     runs-on: ${{ inputs.runs-on }}
     # WHY: A bound against hangs: the coverage jobs of the three repositories read a few XML files.
     timeout-minutes: 10
+    outputs:
+      evidence-artifact: ${{ steps.artifact.outputs.name }}
 
     steps:
       - name: Check out the repository
@@ -43,7 +55,10 @@ jobs:
           persist-credentials: false
           path: repository
 
-      # WHY: The tool comes from the same commit as this workflow, not from a branch head.
+      # WHY: The tool comes from the same commit as this workflow, not from a branch head. It runs as a package with
+      # -E -s from its own checkout, so it can import the tools that read the base branch: -I would also drop the
+      # working directory, which "python -m" otherwise puts first on sys.path.
+      # https://docs.python.org/3/using/cmdline.html
       - name: Check out the coverage tool
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -52,6 +67,23 @@ jobs:
           path: .workflows
           persist-credentials: false
 
+      # WHY: The patch coverage of a pull request counts the lines it adds, which is the difference between the
+      # tested merge commit and the base; the shallow checkout holds only the merge commit. Checkout removes its
+      # credentials, and GitHub "may temporarily require authentication for some clones and fetches of public
+      # repositories over HTTPS"; the helper that gh configures reads GH_TOKEN when Git invokes it, so both run in
+      # the step that fetches (as in change-scope.yml).
+      # https://github.blog/changelog/2026-10-19-some-git-over-https-may-temporarily-require-authentication
+      # https://cli.github.com/manual/gh_auth_setup-git
+      - name: Fetch the pull request base
+        if: github.event_name == 'pull_request'
+        working-directory: repository
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          gh auth setup-git --hostname github.com
+          git fetch --no-tags --depth=1 origin "$BASE_SHA"
+
       - name: Download this run's coverage reports
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
@@ -59,9 +91,19 @@ jobs:
           path: ${{ runner.temp }}/coverage
 
       - name: Enforce the coverage policy
-        shell: bash
+        id: gate
+        working-directory: .workflows
         env:
+          GH_TOKEN: ${{ github.token }}
           SOURCE_CHECKOUT_ROOTS: ${{ inputs.source-checkout-roots }}
+          BASE_REF: ${{ github.base_ref }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          RELEASE_VERSION: ${{ inputs.release-version }}
+          # WHY: The evidence names the reusable workflow commit whose tool measured it, the same values the tool
+          # checkout above uses.
+          # https://docs.github.com/en/actions/reference/workflows-and-actions/contexts#job-context
+          EVIDENCE_WORKFLOW_REPOSITORY: ${{ job.workflow_repository }}
+          EVIDENCE_WORKFLOW_SHA: ${{ job.workflow_sha }}
         run: |
           # WHY: The default checkout uses GITHUB_WORKSPACE; an explicit checkout path is also relative to it.
           # Producers using another workspace or checkout subdirectory can name its absolute root explicitly.
@@ -72,6 +114,57 @@ jobs:
               arguments+=(--checkout-root "$root")
             fi
           done <<< "$SOURCE_CHECKOUT_ROOTS"
-          python3 -I .workflows/tools/coverage/coverage.py --reports "$RUNNER_TEMP/coverage" \
-            --policy repository/.github/coverage-policy.json --release-policy repository/.github/release-policy.json \
-            "${arguments[@]}"
+          # WHY: The checkout of a pull request is the change under review, so the thresholds its base branch
+          # already declares are read from that branch. GITHUB_BASE_REF "is only set when the event that triggers
+          # a workflow run is either pull_request or pull_request_target".
+          # https://docs.github.com/en/actions/reference/workflows-and-actions/variables
+          if [[ "$GITHUB_EVENT_NAME" == pull_request* ]]; then
+            arguments+=(--context pull-request --base-repository "$GITHUB_REPOSITORY" --base-ref "refs/heads/$BASE_REF")
+            # WHY: Only pull_request fetches the base above; the lines a pull request adds are measured against
+            # the base commit of its event, as the change scope is.
+            if [ "$GITHUB_EVENT_NAME" = pull_request ]; then
+              arguments+=(--patch-base "$BASE_SHA")
+            fi
+          elif [ -n "$RELEASE_VERSION" ]; then
+            arguments+=(--context release-candidate --release-version "$RELEASE_VERSION")
+          else
+            arguments+=(--context branch)
+          fi
+          # WHY: A failed gate still writes its evidence, which names the thresholds it missed; the step reports
+          # whether the file exists so the upload below runs for a failed gate and not for an invalid report.
+          status=0
+          python3 -E -s -m tools.coverage --reports "$RUNNER_TEMP/coverage" \
+            --policy "$GITHUB_WORKSPACE/repository/.github/coverage-policy.json" \
+            --release-policy "$GITHUB_WORKSPACE/repository/.github/release-policy.json" \
+            --repository-root "$GITHUB_WORKSPACE/repository" \
+            --evidence-out "$RUNNER_TEMP/quality/coverage-evidence.json" "${arguments[@]}" || status=$?
+          if [ -f "$RUNNER_TEMP/quality/coverage-evidence.json" ]; then
+            echo "written=true" >> "$GITHUB_OUTPUT"
+          fi
+          exit "$status"
+
+      # WHY: Artifacts of earlier attempts stay in the run, and upload-artifact "will fail if an artifact for the
+      # given name already exists", so the name holds the attempt; a caller can run this workflow in several jobs
+      # of one run, so it also holds "the check run ID of the current job". The caller takes the name from this
+      # job's outputs, which a re-run of other jobs keeps ("Jobs that aren't included keep their outputs from the
+      # previous attempt").
+      # https://github.com/actions/upload-artifact/blob/main/README.md
+      # https://docs.github.com/en/actions/reference/workflows-and-actions/contexts#job-context
+      # https://docs.github.com/en/actions/how-tos/manage-workflow-runs/re-run-workflows-and-jobs
+      - name: Name the evidence artifact
+        if: always() && steps.gate.outputs.written == 'true'
+        id: artifact
+        env:
+          ATTEMPT: ${{ github.run_attempt }}
+          CHECK_RUN: ${{ job.check_run_id }}
+        # WHY: The name does not start with "coverage-", so a caller's reports-pattern such as coverage-* never
+        # downloads the evidence of an earlier attempt as a report artifact.
+        run: echo "name=quality-coverage-evidence-$ATTEMPT-$CHECK_RUN" >> "$GITHUB_OUTPUT"
+
+      - name: Upload the coverage evidence
+        if: always() && steps.gate.outputs.written == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ steps.artifact.outputs.name }}
+          path: ${{ runner.temp }}/quality/coverage-evidence.json
+          if-no-files-found: error

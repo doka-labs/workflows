@@ -18,6 +18,9 @@ from datetime import date
 from pathlib import Path
 from urllib.parse import quote
 
+from tools.coverage import coverage
+from tools.coverage import evidence as coverage_evidence
+from tools.quality_dashboard import quality
 from tools.release_lines import attestation, qualification
 from tools.release_lines import policy as policies
 from tools.release_lines.coordinator import observe_authority, protected_head, read_source
@@ -29,6 +32,8 @@ NOTES = "release-notes.md"
 PROBES = "symbol-probes.json"
 ALLOWED_SIGNERS = ".github/allowed_signers"
 MAX_MANIFEST_BYTES = 16 * 1024 * 1024
+EVIDENCE_HANDOFF = "evidence.json"
+SHA256 = re.compile(r"[0-9a-f]{64}\Z")
 # WHY: Every Doka repository uses the Keep a Changelog heading "## [X.Y.Z] - YYYY-MM-DD".
 # https://keepachangelog.com/en/1.1.0/
 HEADING = re.compile(r"^## \[(?P<version>[^\]]+)\] - (?P<date>[0-9]{4}-[0-9]{2}-[0-9]{2})[ \t]*$", re.MULTILINE)
@@ -281,8 +286,56 @@ def check_packages(policy: dict, root: Path, directory: Path, version: str, repo
     return inventory, symbols
 
 
+def bound_evidence(qualification: dict) -> dict[str, str]:
+    """Return the evidence files the qualification attested, by asset name with their SHA-256; none before 0.8."""
+    # WHY: Qualifications from workflows 0.8.0 on name the evidence of a repository with a quality dashboard;
+    # earlier ones and repositories without a dashboard have no such field and stay publishable as they were, as
+    # for the validated archives (require_validated_archives).
+    value = qualification.get("evidence")
+    if value is None:
+        return {}
+
+    require(isinstance(value, dict) and set(value) == set(quality.ASSETS)
+            and all(isinstance(digest, str) and SHA256.fullmatch(digest) is not None for digest in value.values()),
+            "The release qualification names its evidence files in an unknown form.")
+    return dict(value)
+
+
+def require_evidence(manifest: dict, qualification: dict, directory: Path) -> None:
+    """Require the candidate's evidence files to be the ones its qualification attested, for this candidate."""
+    bound = bound_evidence(qualification)
+    require(manifest.get("evidence", {}) == bound, "The evidence files of the candidate differ from the ones its "
+                                                    "qualification attested.")
+    if not bound:
+        return
+
+    for name, digest in bound.items():
+        require((directory / name).is_file() and not (directory / name).is_symlink()
+                and packages.sha256(directory / name) == digest, f"{name} differs from the qualified evidence.")
+
+    # WHY: The digests prove the bytes; reading them proves that they are evidence of this candidate and that the
+    # quality evidence names exactly this coverage evidence, so a reader of the release never pairs two files of
+    # different candidates.
+    try:
+        measured = coverage_evidence.parse((directory / quality.COVERAGE_ASSET).read_bytes())
+        report = quality.parse((directory / quality.QUALITY_ASSET).read_bytes())
+    except coverage.CoverageError as error:
+        raise PublicationError(f"The evidence of the candidate is invalid: {error}") from error
+
+    for document in (measured, report):
+        identity = document["identity"]
+        require((identity["repository"], identity["commit"], identity["tree"], identity["releaseVersion"])
+                == (manifest["repository"], manifest["commit"], manifest["tree"], manifest["version"]),
+                "The evidence belongs to another candidate.")
+
+    require(report["coverage"]["sha256"] == bound[quality.COVERAGE_ASSET]
+            and report["identity"]["releaseLine"] == manifest["sourceRef"]
+            and report["identity"]["qualificationOnly"] is False,
+            "The quality evidence does not belong to this publishable candidate.")
+
+
 def candidate(api, environment: dict, root: Path, *, version: str, directory: Path, probes: Path,
-              output: Path) -> dict:
+              output: Path, evidence: Path | None = None) -> dict:
     """Check the built packages and SBOMs of the qualified commit and write the candidate assets."""
     repository, source_ref, commit = (environment["GITHUB_REPOSITORY"], environment["GITHUB_REF"],
                                       environment["GITHUB_SHA"])
@@ -316,11 +369,33 @@ def candidate(api, environment: dict, root: Path, *, version: str, directory: Pa
                 "tree": tree,
                 "packages": inventory, "symbols": symbols, "sboms": sboms,
                 "notesSha256": packages.sha256(output / NOTES), "probesSha256": packages.sha256(output / PROBES)}
+    # WHY: The manifest names the evidence only when the qualification attested some, so the manifest of a
+    # repository without a dashboard keeps the form every earlier reader expects.
+    bound = bound_evidence(qualification)
+    if bound:
+        require(evidence is not None, "The qualification attested evidence files; the candidate needs them.")
+        manifest["evidence"] = bound
+        for name in bound:
+            require((evidence / name).is_file(), f"The evidence file {name} is missing.")
+            (output / name).write_bytes((evidence / name).read_bytes())
+
+        require_evidence(manifest, qualification, output)
+
     (output / CANDIDATE).write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n", encoding="ascii")
     for path in [*directory.glob("*.nupkg"), *directory.glob("*.snupkg"), *(directory / name for name in sboms)]:
         (output / path.name).write_bytes(path.read_bytes())
 
     return manifest
+
+
+def write_evidence_handoff(manifest: dict, directory: Path, path: Path) -> None:
+    """Write the candidate's evidence files into one JSON file for the stage job; empty without evidence."""
+    # WHY: The stage job runs on another runner and must upload exactly the qualified bytes. The file is written
+    # for every candidate, so the upload step names one fixed path whether or not the repository has evidence;
+    # the evidence is ASCII JSON, so it travels as text like the SBOMs (write_sbom_handoff).
+    files = {name: (directory / name).read_text(encoding="ascii") for name in manifest.get("evidence", {})}
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps({"schemaVersion": 1, "files": files}, sort_keys=True) + "\n", encoding="ascii")
 
 
 def write_sbom_handoff(manifest: dict, directory: Path, path: Path) -> None:
@@ -369,6 +444,17 @@ def assemble_candidate(handoff: Path, package_dir: Path, output: Path) -> list[s
 
         extract_sbom(handoff / "sbom-handoff" / "sboms.json", package["id"], output)
 
+    if manifest.get("evidence"):
+        # WHY: The evidence of a large product exceeds the bound of read_json, which is sized for manifests; the
+        # coverage evidence has its own bound, and the digests below prove the content.
+        path = handoff / "evidence-handoff" / EVIDENCE_HANDOFF
+        require(path.is_file() and path.stat().st_size <= 2 * coverage_evidence.MAX_BYTES,
+                "The evidence handoff is missing or too large.")
+        files = json.loads(path.read_text(encoding="ascii")).get("files", {})
+        for name in manifest["evidence"]:
+            require(isinstance(files.get(name), str), f"The evidence handoff has no {name}.")
+            (output / name).write_text(files[name], encoding="ascii")
+
     expected = expected_assets(manifest)
     changed = sorted(name for name, digest in expected.items() if packages.sha256(output / name) != digest)
     require(not changed, f"The handoff does not hold the attested candidate: {', '.join(changed)}.")
@@ -386,6 +472,12 @@ def expected_assets(manifest: dict) -> dict[str, str]:
         result[package["snupkg"]] = package["snupkgSha256"]
 
     result.update({name: sbom["sha256"] for name, sbom in manifest["sboms"].items()})
+    # WHY: Manifests from workflows 0.8.0 on name the evidence files of a repository with a quality dashboard;
+    # only the two known names are assets, so a manifest cannot add a file of another name through this field.
+    evidence = manifest.get("evidence", {})
+    require(isinstance(evidence, dict) and (not evidence or set(evidence) == set(quality.ASSETS)),
+            "The candidate manifest names its evidence files in an unknown form.")
+    result.update(evidence)
     return result
 
 
@@ -526,6 +618,8 @@ def verify_candidate(repository: str, directory: Path, *, verify=attestation.ver
 
     manifest["qualification"] = run_qualification(manifest, origin["runId"], origin["attempt"], verify=verify)
     require_validated_archives(manifest["qualification"], manifest["packages"], required=False)
+    require_evidence({name: value for name, value in manifest.items() if name != "qualification"},
+                     manifest["qualification"], directory)
     return manifest
 
 
