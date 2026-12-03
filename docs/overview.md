@@ -35,7 +35,7 @@ flowchart LR
   subgraph helper["doka-labs/workflows"]
     lint["workflow-lint.yml"]
     scope["change-scope.yml"]
-    style["code-style.yml"]
+    code_style["code-style.yml"]
     pkg["package-check.yml"]
     req["required-gate.yml"]
     assign["pr-assign.yml"]
@@ -56,7 +56,7 @@ flowchart LR
     tools[("tools/ at job.workflow_sha")]
   end
 
-  ci --> scope & lint & check & review & style & pkg & cov & adr & arch & req & prat & assign
+  ci --> scope & lint & check & review & code_style & pkg & cov & adr & arch & req & prat & assign
   schedule --> coord
   coord -. "workflow_dispatch per active line" .-> workload
   workload --> guard --> audit

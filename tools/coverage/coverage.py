@@ -2,12 +2,15 @@
 
 The union of the gates of MySql (eng/tools/.../CoverageGate), SafeMigrations
 (eng/verify-coverage.py) and NestedSet (eng/verify-coverage.py). The policy is
-`.github/coverage-policy.json` in the product repository.
+`.github/coverage-policy.json` in the product repository. On a pull request the
+thresholds that the base branch already declares come from the base branch.
 """
 
 from __future__ import annotations
 
 import argparse
+import copy
+import hashlib
 import json
 import ntpath
 import posixpath
@@ -18,9 +21,18 @@ import xml.etree.ElementTree as ElementTree
 from dataclasses import dataclass
 from pathlib import Path
 
-POLICY_FIELDS = {"schemaVersion", "evidenceMaxAgeSeconds", "assemblies", "criticalClasses"}
+POLICY_PATH = ".github/coverage-policy.json"
+# WHY: A policy is a few KiB; the bound keeps a malformed or hostile file from being read without limit, as for the
+# release policy.
+MAX_POLICY_BYTES = 1024 * 1024
+POLICY_FIELDS = {"schemaVersion", "evidenceMaxAgeSeconds", "assemblies", "criticalClasses", "patch", "regression"}
+# WHY: The fields a policy had before patch and regression existed. A base branch can still carry that form while
+# the pull request that adds the two blocks is open, so only these are required there (base_thresholds).
+BASE_FIELDS = {"schemaVersion", "evidenceMaxAgeSeconds", "assemblies", "criticalClasses"}
 ASSEMBLY_FIELDS = {"name", "minimumLinePercent", "minimumBranchPercent"}
 CLASS_FIELDS = {"assembly", "name", "minimumLinePercent", "minimumBranchPercent"}
+PATCH_FIELDS = {"minimumLinePercent", "minimumBranchPercent"}
+REGRESSION_FIELDS = {"maximumLineDropPercentagePoints", "maximumBranchDropPercentagePoints"}
 CONDITION = re.compile(r"\((\d+)/(\d+)\)")
 # WHY: A report timestamp more than five minutes in the future is invalid (MySql's FreshnessErrors).
 FUTURE_TOLERANCE_SECONDS = 300
@@ -58,19 +70,33 @@ def _threshold(entry: dict, fields: set[str], label: str) -> None:
         raise CoverageError(f"{label} minimumBranchPercent must be null or above 0 and at most 100.")
 
 
-def load_policy(path: Path) -> dict:
-    """Read and validate the coverage policy."""
-    try:
-        policy = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError) as error:
-        raise CoverageError(f"Cannot read {path.name}.") from error
+def _block(entry, fields: set[str], label: str, *, lowest_allowed: bool) -> None:
+    """Validate a patch or regression block: null, or exactly its numeric fields."""
+    # WHY: null declares that the value is only reported, as evidenceMaxAgeSeconds null declares no age check. Inside
+    # a block every field is a number, so null never has a second meaning next to the branch floor's.
+    if entry is None:
+        return
 
-    if not isinstance(policy, dict) or set(policy) != POLICY_FIELDS or policy["schemaVersion"] != 1:
-        raise CoverageError(f"{path.name} must use schemaVersion 1 with exactly: {', '.join(sorted(POLICY_FIELDS))}.")
+    if not isinstance(entry, dict) or set(entry) != fields:
+        raise CoverageError(f"{label} must be null or contain exactly: {', '.join(sorted(fields))}.")
 
+    for name in sorted(fields):
+        value = entry[name]
+        # WHY: A patch floor of 0 would accept untested changes, as for the assembly floors; a permitted drop of 0
+        # percentage points is meaningful: it forbids any regression.
+        if type(value) not in (int, float) or not (0 <= value <= 100 if lowest_allowed else 0 < value <= 100):
+            bounds = "from 0 to 100" if lowest_allowed else "above 0 and at most 100"
+            raise CoverageError(f"{label} {name} must be {bounds}.")
+
+
+def _entries(policy: dict) -> None:
+    """Validate the age bound, the assembly thresholds and the critical classes of a policy or a base policy."""
     age = policy["evidenceMaxAgeSeconds"]
     if age is not None and (type(age) is not int or age <= 0):
         raise CoverageError("evidenceMaxAgeSeconds must be null or a positive integer.")
+
+    if not isinstance(policy["assemblies"], list) or not isinstance(policy["criticalClasses"], list):
+        raise CoverageError("assemblies and criticalClasses must be arrays.")
 
     names = []
     for entry in policy["assemblies"]:
@@ -88,7 +114,145 @@ def load_policy(path: Path) -> dict:
     if len(classes) != len(set(classes)) or any(assembly not in names for assembly, _ in classes):
         raise CoverageError("Critical classes must be distinct and belong to a policy assembly.")
 
+
+def decode(data: bytes | str, label: str, *, limit: int = MAX_POLICY_BYTES):
+    """Decode JSON of bounded size, by default a policy of at most 1 MiB, and reject duplicate names."""
+    if len(data) > limit:
+        raise CoverageError(f"{label} exceeds {limit // (1024 * 1024)} MiB.")
+
+    # WHY: json.loads keeps the last of two equal names, so a second "assemblies" would silently replace the
+    # reviewed one; the release policy and the candidate manifest reject duplicates for the same reason.
+    # https://docs.python.org/3/library/json.html#json.loads
+    def unique(pairs):
+        result = {}
+        for key, value in pairs:
+            if key in result:
+                raise CoverageError(f"{label} repeats the name {key}.")
+
+            result[key] = value
+
+        return result
+
+    try:
+        return json.loads(data, object_pairs_hook=unique)
+    except ValueError as error:
+        raise CoverageError(f"{label} is not valid JSON.") from error
+
+
+def parse_policy(data: bytes | str, label: str = "coverage-policy.json") -> dict:
+    """Parse and validate a complete coverage policy."""
+    policy = decode(data, label)
+    if not isinstance(policy, dict) or set(policy) != POLICY_FIELDS or policy["schemaVersion"] != 1:
+        raise CoverageError(f"{label} must use schemaVersion 1 with exactly: {', '.join(sorted(POLICY_FIELDS))}.")
+
+    _entries(policy)
+    _block(policy["patch"], PATCH_FIELDS, "patch", lowest_allowed=False)
+    _block(policy["regression"], REGRESSION_FIELDS, "regression", lowest_allowed=True)
     return policy
+
+
+def load_policy(path: Path) -> dict:
+    """Read and validate the coverage policy."""
+    try:
+        data = path.read_bytes()
+    except OSError as error:
+        raise CoverageError(f"Cannot read {path.name}.") from error
+
+    return parse_policy(data, path.name)
+
+
+def base_thresholds(data: bytes | str) -> dict:
+    """Parse the thresholds of the base branch's policy that hold for a pull request into that branch."""
+    # WHY: A pull request check reads the base branch so that the change under review cannot lower the thresholds it
+    # is held to. Only the fields this check relies on are validated: the base branch still carries the policy of
+    # the previous workflows version while the pull request that updates the policy to a new schema is open, and a
+    # complete validation would reject that pull request in its own checks (the release policy check of 0.7.0 did,
+    # see parse_pull_request_authority in tools/release_lines/policy.py).
+    label = "The coverage policy of the base branch"
+    policy = decode(data, label)
+    if not isinstance(policy, dict) or not set(policy) >= BASE_FIELDS or policy["schemaVersion"] != 1:
+        raise CoverageError(f"{label} must use schemaVersion 1 with: {', '.join(sorted(BASE_FIELDS))}.")
+
+    _entries(policy)
+    base = {name: copy.deepcopy(policy[name]) for name in ("evidenceMaxAgeSeconds", "assemblies", "criticalClasses")}
+    if "patch" in policy:
+        _block(policy["patch"], PATCH_FIELDS, "patch", lowest_allowed=False)
+        base["patch"] = copy.deepcopy(policy["patch"])
+
+    return base
+
+
+def protect(policy: dict, base: dict | None) -> dict:
+    """Return the policy a pull request is held to: its own entries with the values the base branch declares."""
+    # WHY: The first policy itself arrives through a pull request, as the first release policy does (check_pr_base
+    # in tools/release_lines/policy.py); without a policy on the base branch there is nothing to hold it to.
+    if base is None:
+        return policy
+
+    # WHY: The entries are the pull request's, so a change that adds a package or deletes a project can pass its own
+    # check (package-check.yml of 0.7.0 used the packages of main and such a pull request could never pass). The
+    # values of an entry the base branch already has are the base branch's, so lowering a floor takes effect only
+    # after the merge. regression is not replaced: only the release run of a merged commit reads it.
+    result = copy.deepcopy(policy)
+    result["evidenceMaxAgeSeconds"] = base["evidenceMaxAgeSeconds"]
+    assemblies = {entry["name"]: entry for entry in base["assemblies"]}
+    classes = {(entry["assembly"], entry["name"]): entry for entry in base["criticalClasses"]}
+    for entry in result["assemblies"]:
+        entry.update(copy.deepcopy(assemblies.get(entry["name"], {})))
+
+    for entry in result["criticalClasses"]:
+        entry.update(copy.deepcopy(classes.get((entry["assembly"], entry["name"]), {})))
+
+    if "patch" in base:
+        result["patch"] = copy.deepcopy(base["patch"])
+
+    return result
+
+
+def retain(policy: dict, base: dict | None, merged: dict[str, dict[tuple[str, str, int], Line]]) -> dict:
+    """Return the policy with every entry of the base branch that the pull request dropped but still measures."""
+    if base is None:
+        return policy
+
+    # WHY: Dropping the policy entry of code that still exists would remove its floor in the pull request's own
+    # check. An entry of the base branch therefore stays in force while the reports still measure its assembly or
+    # class; it can go once the code is gone, so deleting a project still passes.
+    result = copy.deepcopy(policy)
+    names = {entry["name"] for entry in result["assemblies"]}
+    for entry in base["assemblies"]:
+        if entry["name"] not in names and merged.get(entry["name"]):
+            result["assemblies"].append(copy.deepcopy(entry))
+            names.add(entry["name"])
+
+    classes = {(entry["assembly"], entry["name"]) for entry in result["criticalClasses"]}
+    for entry in base["criticalClasses"]:
+        measured = any(name == entry["name"] for _, name, _ in merged.get(entry["assembly"], {}))
+        if (entry["assembly"], entry["name"]) not in classes and entry["assembly"] in names and measured:
+            result["criticalClasses"].append(copy.deepcopy(entry))
+
+    return result
+
+
+def read_base_policy(api, repository: str, base_ref: str) -> dict | None:
+    """Read the coverage policy at the head of the protected base branch; None when the branch has none."""
+    # WHY: The checkout of a pull request is the change under review. The base branch is read through the API at
+    # its exact head commit, and it must be protected, as for the release policy on main.
+    from tools.release_lines import coordinator
+    from tools.release_lines.github import GitHubError
+
+    try:
+        commit = coordinator.protected_head(api, repository, base_ref)
+        try:
+            raw = coordinator.read_source(api, repository, POLICY_PATH, commit)
+        except GitHubError as error:
+            if error.code == "github_http_error" and error.http_status == 404:
+                return None
+
+            raise
+    except GitHubError as error:
+        raise CoverageError(f"Cannot read the coverage policy of {base_ref}: {error}") from error
+
+    return base_thresholds(raw)
 
 
 def source_key(filename: str, source_root: str, checkout_roots: tuple[str, ...]) -> str:
@@ -111,9 +275,23 @@ def source_key(filename: str, source_root: str, checkout_roots: tuple[str, ...])
     return normalized
 
 
-def read_reports(directory: Path, policy: dict, now: float, *, checkout_roots: tuple[str, ...] = ()
-                 ) -> dict[str, dict[tuple[str, str, int], Line]]:
-    """Merge every report line by assembly, source, class and line number."""
+def _integer(value: str | None, report: Path, name: str, *, minimum: int) -> int:
+    """Return a whole-number report attribute, or fail with the report and the attribute."""
+    # WHY: int() raises ValueError for other text, which ended the gate with a traceback instead of a diagnosis.
+    try:
+        number = int(value)
+    except (TypeError, ValueError):
+        number = None
+
+    if number is None or number < minimum:
+        raise CoverageError(f"{report.name} has an invalid {name} value.")
+
+    return number
+
+
+def read_reports(directory: Path, policy: dict, now: float, *, checkout_roots: tuple[str, ...] = (),
+                 inventory: list[dict] | None = None) -> dict[str, dict[tuple[str, str, int], Line]]:
+    """Merge every report line by assembly, source, class and line number; name each report in the inventory."""
     reports = sorted(path for path in directory.rglob("*.xml") if REPORT_NAME.fullmatch(path.name))
     if not reports:
         raise CoverageError(f"No Cobertura reports below {directory}.")
@@ -131,9 +309,14 @@ def read_reports(directory: Path, policy: dict, now: float, *, checkout_roots: t
     merged: dict[str, dict[tuple[str, str, int], Line]] = {}
     for report in reports:
         try:
-            root = ElementTree.parse(report).getroot()
-        except ElementTree.ParseError as error:
+            data = report.read_bytes()
+            root = ElementTree.fromstring(data)
+        except (OSError, ElementTree.ParseError) as error:
             raise CoverageError(f"{report.name} is not valid XML.") from error
+
+        if inventory is not None:
+            inventory.append({"file": report.relative_to(directory).as_posix(),
+                              "sha256": hashlib.sha256(data).hexdigest()})
 
         packages = root.findall("./packages/package")
         # WHY: A cancelled collection can leave instrumented copies that produce an empty report on the next run;
@@ -146,7 +329,11 @@ def read_reports(directory: Path, policy: dict, now: float, *, checkout_roots: t
             raise CoverageError(f"{report} is an empty or invalid Cobertura report.")
 
         if policy["evidenceMaxAgeSeconds"] is not None:
-            timestamp = int(root.get("timestamp", "0"))
+            try:
+                timestamp = int(root.get("timestamp", "0"))
+            except ValueError:
+                timestamp = 0
+
             if timestamp <= 0 or timestamp - now > FUTURE_TOLERANCE_SECONDS:
                 raise CoverageError(f"{report.name} has no valid timestamp.")
 
@@ -167,9 +354,12 @@ def read_reports(directory: Path, policy: dict, now: float, *, checkout_roots: t
                 source = source_key(element.get("filename", ""), roots[0] if roots else "", ordered_prefixes)
                 # WHY: Only the class's direct lines count; method details can repeat an uneven subset (MySql).
                 for line in element.findall("./lines/line"):
-                    key = (source, element.get("name", ""), int(line.get("number", "0")))
+                    # WHY: Cobertura numbers lines from 1 and counts hits from 0, as the measured reports in
+                    # tests/data do.
+                    key = (source, element.get("name", ""), _integer(line.get("number"), report, "line number",
+                                                                    minimum=1))
                     entry = lines.setdefault(key, Line())
-                    entry.covered |= int(line.get("hits", "0")) > 0
+                    entry.covered |= _integer(line.get("hits", "0"), report, "hits", minimum=0) > 0
                     condition = line.get("condition-coverage")
                     if condition is not None:
                         match = CONDITION.search(condition)
@@ -183,11 +373,17 @@ def read_reports(directory: Path, policy: dict, now: float, *, checkout_roots: t
     return merged
 
 
+def counts(lines: list[Line]) -> tuple[dict, dict]:
+    """Return the line and branch counters of a set of merged lines."""
+    return ({"covered": sum(line.covered for line in lines), "total": len(lines)},
+            {"covered": sum(line.covered_branches for line in lines),
+             "total": sum(line.total_branches for line in lines)})
+
+
 def measure(label: str, lines: list[Line], line_floor: float, branch_floor: float | None) -> tuple[str, list[str]]:
     """Return a summary line and the errors of one threshold."""
-    covered = sum(line.covered for line in lines)
-    branches = sum(line.covered_branches for line in lines)
-    total = sum(line.total_branches for line in lines)
+    measured, branched = counts(lines)
+    covered, branches, total = measured["covered"], branched["covered"], branched["total"]
     line_percent = 100 * covered / len(lines) if lines else 0.0
     branch_percent = 100 * branches / total if total else 0.0
     errors = []
@@ -208,41 +404,76 @@ def measure(label: str, lines: list[Line], line_floor: float, branch_floor: floa
             f"({branch_percent:.2f}%)"), errors
 
 
-def verify(directory: Path, policy: dict, shipped: list[str], *, now: float | None = None,
-           checkout_roots: tuple[str, ...] = ()) -> list[str]:
-    """Check all thresholds; every shipped assembly must have a threshold and executed lines (NestedSet)."""
-    merged = read_reports(directory, policy, time.time() if now is None else now, checkout_roots=checkout_roots)
+def evaluate(merged: dict[str, dict[tuple[str, str, int], Line]], policy: dict, shipped: list[str]) -> dict:
+    """Check all thresholds and return the summary lines and one finding per assembly and critical class."""
     names = {entry["name"] for entry in policy["assemblies"]}
     unmeasured = sorted(set(shipped) - names)
     if unmeasured:
         raise CoverageError(f"Shipped assemblies without a coverage threshold: {', '.join(unmeasured)}.")
 
-    summary, errors = [], []
+    summary, findings = [], []
+
+    def finding(code: str, entry: dict, class_name: str | None, lines: list[Line], problems: list[str]) -> None:
+        measured, branched = counts(lines)
+        findings.append({"code": code, "assembly": entry.get("assembly", entry["name"]), "class": class_name,
+                         "status": "failed" if problems else "passed", "lines": measured, "branches": branched,
+                         "minimumLinePercent": entry["minimumLinePercent"],
+                         "minimumBranchPercent": entry["minimumBranchPercent"], "problems": problems})
+
     for entry in policy["assemblies"]:
         lines = list(merged.get(entry["name"], {}).values())
+        problems = []
         if lines and not any(line.covered for line in lines):
-            errors.append(f"{entry['name']} has no executed lines.")
+            problems.append(f"{entry['name']} has no executed lines.")
 
         text, failures = measure(entry["name"], lines, entry["minimumLinePercent"], entry["minimumBranchPercent"])
         summary.append(text)
-        errors.extend(failures)
+        finding("COVERAGE_ASSEMBLY_THRESHOLD", entry, None, lines, problems + failures)
 
     for entry in policy["criticalClasses"]:
         lines = [line for (source, name, number), line in merged.get(entry["assembly"], {}).items()
                  if name == entry["name"]]
         if not lines:
-            errors.append(f"The reports have no class {entry['name']}.")
+            finding("COVERAGE_CLASS_THRESHOLD", entry, entry["name"], lines,
+                    [f"The reports have no class {entry['name']}."])
             continue
 
         text, failures = measure(f"critical class {entry['name']}", lines, entry["minimumLinePercent"],
                                  entry["minimumBranchPercent"])
         summary.append(text)
-        errors.extend(failures)
+        finding("COVERAGE_CLASS_THRESHOLD", entry, entry["name"], lines, failures)
 
+    return {"summary": summary, "findings": findings,
+            "status": "failed" if any(item["problems"] for item in findings) else "passed"}
+
+
+def verify(directory: Path, policy: dict, shipped: list[str], *, now: float | None = None,
+           checkout_roots: tuple[str, ...] = ()) -> list[str]:
+    """Check all thresholds; every shipped assembly must have a threshold and executed lines (NestedSet)."""
+    merged = read_reports(directory, policy, time.time() if now is None else now, checkout_roots=checkout_roots)
+    result = evaluate(merged, policy, shipped)
+    errors = [problem for item in result["findings"] for problem in item["problems"]]
     if errors:
         raise CoverageError(" ".join(errors))
 
-    return summary
+    return result["summary"]
+
+
+def shipped_assemblies(path: Path | None) -> list[str]:
+    """Return release.packages of the release policy, or no names without one."""
+    # WHY: The shipped assemblies are the release packages, so there is no second list to keep in sync.
+    if path is None or not path.is_file():
+        return []
+
+    try:
+        packages = json.loads(path.read_text(encoding="utf-8"))["release"]["packages"]
+    except (OSError, ValueError, KeyError, TypeError) as error:
+        raise CoverageError(f"Cannot read release.packages of {path.name}.") from error
+
+    if not isinstance(packages, list) or not all(isinstance(name, str) for name in packages):
+        raise CoverageError(f"release.packages of {path.name} must be an array of names.")
+
+    return packages
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -254,14 +485,63 @@ def main(argv: list[str] | None = None) -> int:
                         help="Release policy whose release.packages name the shipped assemblies.")
     parser.add_argument("--checkout-root", action="append", default=[],
                         help="Absolute checkout path used to produce reports; repeat for other runners.")
+    parser.add_argument("--base-repository", help="owner/name whose base branch holds the thresholds of a pull "
+                                                  "request; needs --base-ref.")
+    parser.add_argument("--base-ref", help="Base branch of the pull request, refs/heads/<name>.")
+    parser.add_argument("--evidence-out", type=Path,
+                        help="Write the coverage evidence of this measurement; needs --repository-root.")
+    parser.add_argument("--repository-root", type=Path, help="Checkout whose commit the reports measured.")
+    parser.add_argument("--context", choices=("pull-request", "branch", "release-candidate"), default="branch",
+                        help="Kind of run that produced the reports.")
+    parser.add_argument("--release-version", help="Candidate version in a release-candidate run.")
+    parser.add_argument("--patch-base", help="Base commit of the pull request; measures the lines it adds and "
+                                             "needs --repository-root.")
     args = parser.parse_args(argv)
+    if (args.base_repository is None) != (args.base_ref is None):
+        parser.error("--base-repository and --base-ref belong together.")
+
+    if (args.evidence_out is not None or args.patch_base is not None) and args.repository_root is None:
+        parser.error("--evidence-out and --patch-base need --repository-root.")
+
     try:
-        # WHY: The shipped assemblies are the release packages, so there is no second list to keep in sync.
-        shipped = []
-        if args.release_policy is not None and args.release_policy.is_file():
-            shipped = json.loads(args.release_policy.read_text(encoding="utf-8"))["release"]["packages"]
-        for line in verify(args.reports, load_policy(args.policy), shipped, checkout_roots=tuple(args.checkout_root)):
+        own = load_policy(args.policy)
+        policy, base = own, None
+        if args.base_repository is not None:
+            from tools.release_lines.github import GitHub
+
+            base = read_base_policy(GitHub(), args.base_repository, args.base_ref)
+            policy = protect(own, base)
+
+        shipped = shipped_assemblies(args.release_policy)
+        inventory: list[dict] = []
+        now = time.time()
+        merged = read_reports(args.reports, policy, now, checkout_roots=tuple(args.checkout_root),
+                              inventory=inventory)
+        policy = retain(policy, base, merged)
+        result = evaluate(merged, policy, shipped)
+        for line in result["summary"]:
             print(line)
+
+        changed = None
+        if args.patch_base is not None:
+            from tools.coverage import evidence, patch
+
+            changed = patch.measure(merged, policy, patch.added_lines(args.repository_root, args.patch_base),
+                                    evidence.tracked_files(args.repository_root), args.patch_base)
+            print(patch.summary(changed))
+
+        if args.evidence_out is not None:
+            from tools.coverage import evidence
+
+            evidence.write(args.evidence_out, evidence.build(
+                merged, policy, shipped, result, inventory, root=args.repository_root, context=args.context,
+                release_version=args.release_version, measured_at=now, policy_bytes=args.policy.read_bytes(),
+                patch=changed))
+
+        errors = [problem for item in result["findings"] for problem in item["problems"]]
+        errors += changed["problems"] if changed else []
+        if errors:
+            raise CoverageError(" ".join(errors))
     except CoverageError as error:
         print(f"::error::{error}", file=sys.stderr)
         return 1

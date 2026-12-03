@@ -536,7 +536,17 @@ class DeployWorkflowTests(unittest.TestCase):
         decide, use_artifact = steps.split("      - name: Deploy the site\n", 1)
 
         # Assert
-        self.assertIn("ref: refs/tags/${{ inputs.tag }}", build)
+        self.assertIn("ref: refs/tags/${{ matrix.tag }}", build)
+        self.assertIn("include: ${{ fromJSON(needs.plan.outputs.builds) }}", build)
+        self.assertIn("released-artifact: ${{ matrix.role == 'released' && steps.artifact.outputs.name || '' }}",
+                      build)
+        self.assertIn("owner-artifact: ${{ matrix.role == 'owner' && steps.artifact.outputs.name || '' }}", build)
+        self.assertIn('echo "name=github-pages-$ATTEMPT-$ROLE" >> "$GITHUB_OUTPUT"', build)
+        self.assertNotIn("if: matrix.tag ==", build)
+        self.assertIn("PACK_CONFIGURATION: ${{ matrix.configuration }}", build)
+        self.assertIn('decide "$RELEASED_TAG" "$RELEASED_ARTIFACT" "$RELEASED_FINGERPRINT"', decide)
+        self.assertIn('decide "$OWNER_TAG" "$OWNER_ARTIFACT" "$OWNER_FINGERPRINT"', decide)
+        self.assertIn("artifact_name: ${{ steps.decide.outputs.artifact }}", use_artifact)
         restore = build.split("      - name: Restore the shipped projects\n", 1)[1].split("      - name:", 1)[0]
         for argument in ('"-p:Configuration=$PACK_CONFIGURATION"', '"-p:Version=${TAG#v}"',
                          '"-p:PackageVersion=${TAG#v}"'):
@@ -559,10 +569,12 @@ class DeployWorkflowTests(unittest.TestCase):
         # Assert
         self.assertIn("jq -r '.[]' <<<\"$PROJECTS\"", restore)
         self.assertNotIn("$PROJECTS; do", restore)
-        self.assertIn("artifact: ${{ steps.artifact.outputs.name }}", build)
-        self.assertIn("echo \"name=github-pages-$ATTEMPT\" >> \"$GITHUB_OUTPUT\"", build)
+        self.assertIn("released-artifact: ${{ matrix.role == 'released' && steps.artifact.outputs.name || '' }}",
+                      build)
+        self.assertIn("echo \"name=github-pages-$ATTEMPT-$ROLE\" >> \"$GITHUB_OUTPUT\"", build)
         self.assertIn("name: ${{ steps.artifact.outputs.name }}", upload)
-        self.assertIn("artifact_name: ${{ needs.build.outputs.artifact }}", deploy)
+        self.assertIn("RELEASED_ARTIFACT: ${{ needs.build.outputs.released-artifact }}", deploy)
+        self.assertIn("artifact_name: ${{ steps.decide.outputs.artifact }}", deploy)
 
 
 class GenerateOutputTests(unittest.TestCase):

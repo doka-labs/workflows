@@ -8,17 +8,23 @@ run, and its test results are complete.
 
 from __future__ import annotations
 
+import datetime
 import hashlib
 import json
 import os
 import re
 import subprocess
 import tempfile
+import time
 import xml.etree.ElementTree as ElementTree
 from pathlib import Path
 
 from tools.change_scope import scope as change_scope
+from tools.coverage import coverage
+from tools.coverage import evidence as coverage_evidence
 from tools.dependency_audit.audit import source_projects
+from tools.quality_dashboard import config as dashboard
+from tools.quality_dashboard import quality
 from tools.release_lines import attestation
 from tools.release_lines import policy as policies
 from tools.release_lines.github import GitHubError
@@ -464,9 +470,111 @@ def protected_gates(root: Path, repository: str, tree: str, source_ref: str, pol
     return gates
 
 
+def read_coverage_evidence(path: Path, environment: dict, root: Path, *, tree: str, version: str,
+                           packages: list[str]) -> tuple[dict, str]:
+    """Return the coverage evidence of this run's gate and its digest, after checking that it is this candidate's."""
+    try:
+        data = path.read_bytes()
+        document = coverage_evidence.parse(data)
+        policy_bytes = (root / coverage.POLICY_PATH).read_bytes()
+        policy = coverage.parse_policy(policy_bytes)
+    except (OSError, coverage.CoverageError) as error:
+        raise QualificationError(f"The coverage evidence cannot be used: {error}") from error
+
+    identity = document["identity"]
+    # WHY: An artifact name alone proves nothing about its content. The evidence must name this repository, the
+    # commit and tree being qualified, this version and this run; an earlier attempt of this run is accepted
+    # because a re-run reuses the gate job that succeeded ("Jobs that aren't included keep their outputs from the
+    # previous attempt").
+    # https://docs.github.com/en/actions/how-tos/manage-workflow-runs/re-run-workflows-and-jobs
+    expected = {"repository": environment.get("GITHUB_REPOSITORY"),
+                "repositoryId": environment.get("GITHUB_REPOSITORY_ID"), "commit": environment.get("GITHUB_SHA"),
+                "tree": tree, "runId": environment.get("GITHUB_RUN_ID"), "context": "release-candidate",
+                "releaseVersion": version,
+                # WHY: The gate and the qualification are pinned together, so both ran the tools of one commit;
+                # evidence of another tool version could follow other rules than this reader checks.
+                "workflowRepository": environment.get("EVIDENCE_WORKFLOW_REPOSITORY"),
+                "workflowCommit": environment.get("EVIDENCE_WORKFLOW_SHA")}
+    differing = sorted(name for name, value in expected.items() if identity[name] != value)
+    if differing:
+        raise QualificationError(f"The coverage evidence belongs to another candidate or run: {', '.join(differing)}.")
+
+    if identity["runAttempt"] > int(environment.get("GITHUB_RUN_ATTEMPT", "0")):
+        raise QualificationError("The coverage evidence comes from a later attempt than this qualification.")
+
+    if document["evaluation"]["status"] != "passed":
+        raise QualificationError("The coverage evidence reports a failed coverage gate.")
+
+    # WHY: The release run measures a merged commit, so the gate enforced the policy file of that commit as it is;
+    # evidence of other thresholds or other shipped assemblies is not this candidate's measurement.
+    measured = document["policy"]
+    if (measured["sha256"] != hashlib.sha256(policy_bytes).hexdigest() or measured["snapshot"] != policy
+            or measured["shippedAssemblies"] != sorted(packages)):
+        raise QualificationError("The coverage evidence was measured against another policy than the candidate's.")
+
+    return document, hashlib.sha256(data).hexdigest()
+
+
+def require_coverage_input(root: Path, coverage_path: Path | None) -> None:
+    """Require the coverage evidence when the repository enables the quality dashboard."""
+    try:
+        enabled = dashboard.load(root)["enabled"]
+    except dashboard.ConfigError as error:
+        raise QualificationError(str(error)) from error
+
+    # WHY: A repository with a dashboard publishes the evidence of every release, so its candidate does not
+    # qualify without it; a repository without one qualifies as before and its predicate has no evidence field.
+    if enabled and coverage_path is None:
+        raise QualificationError("The repository enables the quality dashboard, so the qualification needs the "
+                                 "coverage evidence of this run's coverage gate.")
+
+
+def check_regression(api, repository: str, document: dict, policy: dict, *, version: str, line: str,
+                     verify=attestation.verify, download=None) -> dict:
+    """Compare the candidate's coverage with the previous release of its line and enforce the regression block."""
+    from tools.quality_dashboard import catalog, comparison
+
+    options = {} if download is None else {"download": download}
+    try:
+        earlier = catalog.find_baseline(api, repository, version, line, verify=verify, **options)
+    except (catalog.CatalogError, GitHubError) as error:
+        # WHY: An earlier release that names evidence must have it; a failed read is not a missing baseline, so
+        # it stops the qualification instead of letting a regression pass unmeasured.
+        raise QualificationError(f"Cannot read the baseline of the regression check: {error}") from error
+
+    result = comparison.compare(earlier["evidence"]["coverage"] if earlier else None, document,
+                                policy["regression"])
+    if result["problems"]:
+        raise QualificationError(f"Coverage regressed against {earlier['tag']}: {' '.join(result['problems'])}")
+
+    return {"baseline": earlier["tag"] if earlier else None, **result}
+
+
+def write_evidence(output: Path, coverage_path: Path, document: dict, digest: str, environment: dict, *,
+                   snapshot: dict, gates: list[dict], tests: list[dict], regression: dict,
+                   now: float) -> dict[str, str]:
+    """Write both evidence files next to the predicates and return their digests by asset name."""
+    directory = output / "evidence"
+    directory.mkdir(parents=True, exist_ok=True)
+    # WHY: The bytes the gate uploaded are kept as they are; a file serialized again could differ from the bytes
+    # whose digest the gate's evidence artifact holds.
+    (directory / quality.COVERAGE_ASSET).write_bytes(coverage_path.read_bytes())
+    qualified = datetime.datetime.fromtimestamp(int(now), datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    try:
+        report = quality.build(document, digest, release_line=snapshot["sourceRef"],
+                               qualification_only=snapshot["qualificationOnly"],
+                               run_attempt=int(environment["GITHUB_RUN_ATTEMPT"]), tests=tests, gates=gates,
+                               qualified_at=qualified, regression=regression)
+        written = coverage_evidence.write(directory / quality.QUALITY_ASSET, report)
+    except coverage.CoverageError as error:
+        raise QualificationError(f"The quality evidence cannot be written: {error}") from error
+
+    return {quality.COVERAGE_ASSET: digest, quality.QUALITY_ASSET: written}
+
+
 def qualify(api, environment: dict, root: Path, *, version: str, qualification_only: bool, trx_dir: Path,
-            output: Path, package_dir: Path, pack_configuration: str = "Release", verify=attestation.verify,
-            run=subprocess.run, fetcher=None, verifier=None) -> dict:
+            output: Path, package_dir: Path, pack_configuration: str = "Release", coverage_path: Path | None = None,
+            verify=attestation.verify, run=subprocess.run, fetcher=None, verifier=None, now=None) -> dict:
     """Qualify the checked-out candidate and write the subject and both predicates; return a summary."""
     repository = environment.get("GITHUB_REPOSITORY", "")
     source_ref = environment.get("GITHUB_REF", "")
@@ -500,8 +608,23 @@ def qualify(api, environment: dict, root: Path, *, version: str, qualification_o
         validated = require_package_validation(root, policy["release"]["packages"], package_dir=package_dir,
                                                version=version, configuration=pack_configuration, work=Path(work),
                                                run=run, fetcher=fetcher, verifier=verifier)
+    predicate = {"schemaVersion": 1, "repository": repository, "sourceRef": source_ref, "commit": commit,
+                 "tree": tree, "version": version, "snapshot": snapshot, "gates": gates, "tests": tests,
+                 "packageValidation": validated}
+    require_coverage_input(root, coverage_path)
+    if coverage_path is not None:
+        document, digest = read_coverage_evidence(coverage_path, environment, root, tree=tree, version=version,
+                                                  packages=policy["release"]["packages"])
+        # WHY: The predicate names both files by digest, so the attestation of this qualification binds their
+        # bytes: the candidate and the publication accept only files with these digests. The quality evidence is
+        # written before the predicate and holds no digest of it, so no file names a digest that depends on itself.
+        regression = check_regression(api, repository, document, document["policy"]["snapshot"], version=version,
+                                      line=source_ref, verify=verify)
+        predicate["evidence"] = write_evidence(output, coverage_path, document, digest, environment,
+                                               snapshot=snapshot, gates=gates, tests=tests, regression=regression,
+                                               now=time.time() if now is None else now)
+
     attestation.write_predicate(output / "snapshot.json", snapshot)
-    attestation.write_predicate(output / "qualification.json", {
-        "schemaVersion": 1, "repository": repository, "sourceRef": source_ref, "commit": commit, "tree": tree,
-        "version": version, "snapshot": snapshot, "gates": gates, "tests": tests, "packageValidation": validated})
-    return {"tree": tree, "subject": str(subject), "gates": len(gates), "testProjects": len(tests)}
+    attestation.write_predicate(output / "qualification.json", predicate)
+    return {"tree": tree, "subject": str(subject), "gates": len(gates), "testProjects": len(tests),
+            "evidence": "evidence" in predicate}

@@ -101,6 +101,10 @@ def main(argv: list[str] | None = None) -> int:
     candidate.add_argument("--output", type=Path, required=True)
     candidate.add_argument("--handoff", type=Path, required=True,
                            help="JSON file that carries the SBOMs to the SBOM jobs.")
+    candidate.add_argument("--evidence", type=Path,
+                           help="Directory with the evidence files of this run's qualification.")
+    candidate.add_argument("--evidence-handoff", type=Path, required=True,
+                           help="JSON file that carries the evidence files to the stage job.")
     extract = commands.add_parser("sbom-extract", help="Write one package's SBOM from the candidate's handoff file.")
     extract.add_argument("--handoff", type=Path, required=True)
     extract.add_argument("--package", required=True)
@@ -202,8 +206,11 @@ def main(argv: list[str] | None = None) -> int:
         if args.command == "candidate":
             manifest = publication.candidate(api, environment, args.root.resolve(), version=args.version,
                                              directory=args.packages.resolve(), probes=args.probes.resolve(),
-                                             output=args.output.resolve())
+                                             output=args.output.resolve(),
+                                             evidence=args.evidence.resolve() if args.evidence is not None
+                                             else None)
             publication.write_sbom_handoff(manifest, args.output.resolve(), args.handoff.resolve())
+            publication.write_evidence_handoff(manifest, args.output.resolve(), args.evidence_handoff.resolve())
             _output("packages", json.dumps([item["id"] for item in manifest["packages"]]))
             _summary(f"## Release candidate {manifest['version']}\n\nThe draft holds the candidate. The tag check "
                      "after the SBOM jobs decides whether the signed tag may be created.\n")

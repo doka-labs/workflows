@@ -5,7 +5,10 @@ name: API Reference
 # repository's GitHub Pages. The highest stable release replaces the site;
 # before the first stable release the highest pre-release does. The site is
 # built for every release, so a broken document fails the run even when the
-# site is kept.
+# site is kept. A repository with a quality dashboard gets it as part of the
+# same site, built from the evidence of all its releases; a release that does
+# not replace the site then rebuilds the site of the release that owns it, so
+# the history gains the new release.
 
 on:
   workflow_call:
@@ -29,16 +32,86 @@ permissions:
   contents: read
 
 jobs:
-  build:
-    name: Build
+  plan:
+    name: Plan
+    # WHY: attestations read lets the plan verify the provenance and the qualification of the release that owns
+    # the site, which record the configuration its packages were packed in.
+    # https://docs.github.com/en/rest/repos/attestations#list-attestations
     permissions:
       contents: read
+      attestations: read
     runs-on: ${{ inputs.runs-on }}
+    # WHY: A bound against hangs: the job reads the release list, one file and one release's attestations.
+    timeout-minutes: 5
+    outputs:
+      builds: ${{ steps.plan.outputs.builds }}
+
+    steps:
+      # WHY: The build jobs need a Linux x64 runner for the pinned DocFX archive; an unsupported label fails here,
+      # before any checkout, instead of in every build job.
+      - name: Require a Linux x64 runner
+        if: runner.os != 'Linux' || runner.arch != 'X64'
+        run: |
+          echo '::error::API reference requires a Linux x64 runner.'
+          exit 1
+
+      # WHY: The tools come from the same commit as this workflow, not from a branch head.
+      - name: Check out the site tools
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          path: .workflows
+          persist-credentials: false
+
+      # WHY: The release that owns the site is the highest stable one. When another release is published and that
+      # owner has a quality dashboard, the owner's site is built again so its history shows the new release; the
+      # released tag is still built, so a broken document fails the run. The owner's site is built with the
+      # configuration its own packages were packed in, which its attested qualification records: the
+      # pack-configuration input is the released tag's, and a project can select its package ID by configuration.
+      # https://learn.microsoft.com/visualstudio/msbuild/msbuild-conditions
+      - name: Name the tags to build
+        id: plan
+        working-directory: .workflows
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag }}
+          PACK_CONFIGURATION: ${{ inputs.pack-configuration }}
+        run: |
+          [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]] || { echo "::error::tag must be v<version>"; exit 1; }
+          python3 -E -s -m tools.quality_dashboard plan --repository "$GITHUB_REPOSITORY" --tag "$TAG" \
+            --pack-configuration "$PACK_CONFIGURATION"
+
+  build:
+    name: Build ${{ matrix.tag }}
+    needs: plan
+    # WHY: attestations read lets the dashboard verify the provenance of each release's candidate manifest, as the
+    # stage job of release-candidate.yml does for a draft.
+    # https://docs.github.com/en/rest/repos/attestations#list-attestations
+    permissions:
+      contents: read
+      attestations: read
+    runs-on: ${{ inputs.runs-on }}
+    strategy:
+      # WHY: The released tag is validated even when the site of another tag fails to build, and the reverse.
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.plan.outputs.builds) }}
     # WHY: A bound against hangs: restoring the shipped projects and building the site take a few minutes.
     timeout-minutes: 20
     outputs:
-      deploy: ${{ steps.decide.outputs.deploy }}
-      artifact: ${{ steps.artifact.outputs.name }}
+      # WHY: The two jobs read the release list at different moments, so both can find that their tag owns the
+      # site. Each job therefore has outputs of its own, named after its role, and the deploy job chooses between
+      # them from the release list at that time. "When using a matrix, job outputs will be combined from all jobs
+      # inside the matrix", and "An output with an empty value is not set, so it does not override a value set by
+      # another matrix job", so a job never touches the outputs of the other role.
+      # https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#jobsjob_idoutputs
+      released-tag: ${{ matrix.role == 'released' && steps.artifact.outputs.name != '' && matrix.tag || '' }}
+      released-artifact: ${{ matrix.role == 'released' && steps.artifact.outputs.name || '' }}
+      released-fingerprint: ${{ matrix.role == 'released' && steps.dashboard.outputs.fingerprint || '' }}
+      owner-tag: ${{ matrix.role == 'owner' && steps.artifact.outputs.name != '' && matrix.tag || '' }}
+      owner-artifact: ${{ matrix.role == 'owner' && steps.artifact.outputs.name || '' }}
+      owner-fingerprint: ${{ matrix.role == 'owner' && steps.dashboard.outputs.fingerprint || '' }}
 
     steps:
       # WHY: The pinned DocFX archive contains a Linux x64 executable.
@@ -54,7 +127,7 @@ jobs:
       - name: Check out the released tag
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: refs/tags/${{ inputs.tag }}
+          ref: refs/tags/${{ matrix.tag }}
           persist-credentials: false
           path: repository
 
@@ -89,15 +162,16 @@ jobs:
           echo "$SHA256  $RUNNER_TEMP/docfx.zip" | sha256sum --check --strict
           unzip -q "$RUNNER_TEMP/docfx.zip" -d "$RUNNER_TEMP/docfx"
 
+      # WHY: Each job asks for its own tag, from the release list as it is now. The plan can have read an older
+      # list, in which a release that was just published is missing; a decision taken from the plan would then let
+      # no job deploy.
       - name: Decide whether the release replaces the site
         id: decide
         working-directory: .workflows
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG: ${{ inputs.tag }}
-        run: |
-          [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]] || { echo "::error::tag must be v<version>"; exit 1; }
-          python3 -E -s -m tools.api_reference should-deploy --repository "$GITHUB_REPOSITORY" --version "${TAG#v}"
+          TAG: ${{ matrix.tag }}
+        run: python3 -E -s -m tools.api_reference should-deploy --repository "$GITHUB_REPOSITORY" --version "${TAG#v}"
 
       # WHY: The site lists the records from the index madr-check writes; the digest is madr-check 0.2.0, the same as
       # in decision-records.yml. The tool needs the .git of the checkout to resolve links and writes as the runner user.
@@ -116,12 +190,30 @@ jobs:
         id: generate
         working-directory: .workflows
         env:
-          TAG: ${{ inputs.tag }}
-          PACK_CONFIGURATION: ${{ inputs.pack-configuration }}
+          TAG: ${{ matrix.tag }}
+          PACK_CONFIGURATION: ${{ matrix.configuration }}
         run: >-
           python3 -E -s -m tools.api_reference generate --root "$GITHUB_WORKSPACE/repository"
           --title "${GITHUB_REPOSITORY#*/}" --repository "$GITHUB_REPOSITORY" --tag "$TAG"
           --pack-configuration "$PACK_CONFIGURATION"
+
+      # WHY: The dashboard is written into the generated site sources, so DocFX builds it as part of the one site.
+      # It reads the evidence of every release from the release assets and verifies each against the attested
+      # candidate manifest; a repository without .github/quality-dashboard.json gets none. Source text of earlier
+      # releases is read from their commits, which the shallow checkout lacks; checkout removes its credentials,
+      # and the helper that gh configures reads GH_TOKEN when Git fetches (as in change-scope.yml).
+      # https://cli.github.com/manual/gh_auth_setup-git
+      - name: Add the quality dashboard
+        if: steps.decide.outputs.deploy == 'true'
+        id: dashboard
+        working-directory: .workflows
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ matrix.tag }}
+        run: |
+          gh auth setup-git --hostname github.com
+          python3 -E -s -m tools.quality_dashboard build --repository "$GITHUB_REPOSITORY" \
+            --root "$GITHUB_WORKSPACE/repository" --stage "$GITHUB_WORKSPACE/repository/.docfx" --tag "$TAG"
 
       # WHY: DocFX evaluates the projects with the pack's configuration and the tag's version, so the restore uses
       # the same properties; a dependency that depends on them would otherwise resolve differently.
@@ -130,8 +222,8 @@ jobs:
         working-directory: repository
         env:
           PROJECTS: ${{ steps.generate.outputs.projects }}
-          PACK_CONFIGURATION: ${{ inputs.pack-configuration }}
-          TAG: ${{ inputs.tag }}
+          PACK_CONFIGURATION: ${{ matrix.configuration }}
+          TAG: ${{ matrix.tag }}
         run: |
           while IFS= read -r project; do
             dotnet restore "$project" -p:ContinuousIntegrationBuild=true "-p:Configuration=$PACK_CONFIGURATION" \
@@ -143,16 +235,27 @@ jobs:
         working-directory: repository
         run: '"$RUNNER_TEMP/docfx/docfx" .docfx/docfx.json --warningsAsErrors'
 
+      # WHY: The built site is checked once more: every page, data file and asset the dashboard needs is present,
+      # the chart library is the reviewed file, and the site stays below the size a build may publish.
+      - name: Check the dashboard in the built site
+        if: steps.dashboard.outputs.enabled == 'true'
+        working-directory: .workflows
+        run: python3 -E -s -m tools.quality_dashboard verify-site --site "$GITHUB_WORKSPACE/repository/.docfx/_site"
+
       # WHY: Artifacts of earlier attempts stay in the run, and deploy-pages stops when more than one artifact
       # carries its name, so every attempt of this job uploads its own; the deploy job takes the name from this
-      # job's outputs, so a deploy that is re-run alone still finds the site its build uploaded.
+      # job's outputs, so a deploy that is re-run alone still finds the site its build uploaded. The name also
+      # holds the role, because both jobs of one attempt can upload a site and an upload "will fail if an artifact
+      # for the given name already exists".
       # https://github.com/actions/deploy-pages/blob/368f82528645a54fb793d4d04e342629a3f51346/src/internal/api-client.js#L72-L82
+      # https://github.com/actions/upload-artifact/blob/main/README.md
       - name: Name the site artifact
         if: steps.decide.outputs.deploy == 'true'
         id: artifact
         env:
           ATTEMPT: ${{ github.run_attempt }}
-        run: echo "name=github-pages-$ATTEMPT" >> "$GITHUB_OUTPUT"
+          ROLE: ${{ matrix.role }}
+        run: echo "name=github-pages-$ATTEMPT-$ROLE" >> "$GITHUB_OUTPUT"
 
       - name: Upload the site
         if: steps.decide.outputs.deploy == 'true'
@@ -164,7 +267,7 @@ jobs:
   deploy:
     name: Deploy
     needs: build
-    if: needs.build.outputs.deploy == 'true'
+    if: needs.build.outputs.released-artifact != '' || needs.build.outputs.owner-artifact != ''
     # WHY: Deploying to Pages needs pages write and an OIDC token, in the github-pages environment. Contents read
     # lets the job check out the pinned site tools and read the release list before deploying.
     # https://docs.github.com/en/pages/getting-started-with-github-pages/using-custom-workflows-with-github-pages
@@ -198,19 +301,48 @@ jobs:
           persist-credentials: false
 
       # WHY: The build's decision can grow stale while building or waiting in the queue. Sample the release list
-      # while the Pages lock is held, immediately before using the artifact from this run.
+      # while the Pages lock is held, immediately before using the artifact from this run. Each built site is
+      # asked for its own tag; at most one tag owns the site in one release list, so at most one is chosen.
+      # should-deploy writes its answer as a step output, so each call gets an output file of its own.
       # https://docs.github.com/en/actions/how-tos/write-workflows/choose-when-workflows-run/control-workflow-concurrency
       - name: Recheck which release replaces the site
         id: decide
         working-directory: .workflows
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG: ${{ inputs.tag }}
-        run: python3 -E -s -m tools.api_reference should-deploy --repository "$GITHUB_REPOSITORY" --version "${TAG#v}"
+          RELEASED_TAG: ${{ needs.build.outputs.released-tag }}
+          RELEASED_ARTIFACT: ${{ needs.build.outputs.released-artifact }}
+          RELEASED_FINGERPRINT: ${{ needs.build.outputs.released-fingerprint }}
+          OWNER_TAG: ${{ needs.build.outputs.owner-tag }}
+          OWNER_ARTIFACT: ${{ needs.build.outputs.owner-artifact }}
+          OWNER_FINGERPRINT: ${{ needs.build.outputs.owner-fingerprint }}
+        run: |
+          decide() {
+            local tag="$1" artifact="$2" fingerprint="$3" answer="$RUNNER_TEMP/decide-$2"
+            [ -n "$artifact" ] || return 0
+            GITHUB_OUTPUT="$answer" python3 -E -s -m tools.api_reference should-deploy \
+              --repository "$GITHUB_REPOSITORY" --version "${tag#v}"
+            if grep --quiet --line-regexp 'deploy=true' "$answer"; then
+              { echo "deploy=true"; echo "artifact=$artifact"; echo "fingerprint=$fingerprint"; } >> "$GITHUB_OUTPUT"
+            fi
+          }
+          decide "$RELEASED_TAG" "$RELEASED_ARTIFACT" "$RELEASED_FINGERPRINT"
+          decide "$OWNER_TAG" "$OWNER_ARTIFACT" "$OWNER_FINGERPRINT"
+
+      # WHY: The dashboard was built from the releases listed at build time. A release published since then is
+      # missing from the built site, so the site is not deployed and the run fails with the remedy; there is no
+      # transaction between a release and Pages, and a re-run builds from the current releases.
+      - name: Recheck the releases the dashboard was built from
+        if: steps.decide.outputs.deploy == 'true' && steps.decide.outputs.fingerprint != ''
+        working-directory: .workflows
+        env:
+          GH_TOKEN: ${{ github.token }}
+          FINGERPRINT: ${{ steps.decide.outputs.fingerprint }}
+        run: python3 -E -s -m tools.quality_dashboard fingerprint --repository "$GITHUB_REPOSITORY" --expect "$FINGERPRINT"
 
       - name: Deploy the site
         if: steps.decide.outputs.deploy == 'true'
         id: deployment
         uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1
         with:
-          artifact_name: ${{ needs.build.outputs.artifact }}
+          artifact_name: ${{ steps.decide.outputs.artifact }}

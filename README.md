@@ -339,9 +339,44 @@ threshold with executed lines for every package in `release.packages`.
   "schemaVersion": 1,
   "evidenceMaxAgeSeconds": null,
   "assemblies": [{"name": "Doka.Example", "minimumLinePercent": 90, "minimumBranchPercent": 80}],
-  "criticalClasses": []
+  "criticalClasses": [],
+  "patch": null,
+  "regression": {"maximumLineDropPercentagePoints": 1, "maximumBranchDropPercentagePoints": 2}
 }
 ```
+
+Every field is required. `patch` and `regression` are `null`, which means the
+value is only reported, or an object whose fields are all numbers, which
+means the threshold holds: `patch` with `minimumLinePercent` and
+`minimumBranchPercent` (above 0, at most 100) for the lines a pull request
+adds, `regression` with `maximumLineDropPercentagePoints` and
+`maximumBranchDropPercentagePoints` (0 to 100) against the previous release
+of the line.
+
+On a pull request the gate holds the change to the thresholds of its base
+branch, so a change cannot lower the thresholds it is checked against:
+
+- The entries (assemblies, critical classes) are the pull request's, so a
+  change that adds a package or deletes a project passes its own check.
+- For an entry the base branch already has, the floors of the base branch
+  apply; `evidenceMaxAgeSeconds` and `patch` also come from the base branch.
+  A lowered or raised value therefore takes effect after the merge.
+- An entry of the base branch that the pull request drops stays in force
+  while the reports still measure its assembly or class, so the floor of
+  existing code cannot be removed in the change it is checked on. Once the
+  code is gone, the entry can go.
+- What the base branch does not have yet, such as the first policy or a new
+  entry, comes with the pull request that adds it; only the review checks it.
+- The base branch must be protected.
+
+The gate writes `coverage-evidence.json` and uploads it as the artifact named
+by its output `evidence-artifact`: the identity of the measured commit and
+run, the digest of every report, the policy it enforced, every measured line
+of the policy's assemblies and one finding per assembly and critical class.
+A failed gate uploads its evidence too; an invalid report or policy writes
+none. Sources that are not regular files of the measured commit keep their
+lines without the path the runner reported. In a release run, pass the
+candidate version as `release-version`.
 
 The gate reads every file named `*.cobertura.xml`, or with a numeric
 timestamp before `.xml` as coverlet.MTP writes it, in the artifacts that match
@@ -760,10 +795,23 @@ jobs:
     if: needs.preflight.outputs.resume == 'false'
     runs-on: ubuntu-26.04
     steps:
-      - run: echo "Build, test, pack; upload test-results-* and the packages artifact."
+      - run: echo "Build, test, pack; upload test-results-*, coverage-* and the packages artifact."
+
+  # WHY: Only for a repository with .github/quality-dashboard.json: the candidate's own coverage measurement,
+  # whose evidence the qualification binds. Name the job as a candidate-produced gate in the release policy.
+  coverage:
+    needs: [preflight, build]
+    if: needs.preflight.outputs.resume == 'false'
+    permissions:
+      contents: read
+      actions: read
+    uses: doka-labs/workflows/.github/workflows/coverage-gate.yml@<commit-sha> # v<version>
+    with:
+      reports-pattern: coverage-*
+      release-version: ${{ inputs.version }}
 
   qualification:
-    needs: [preflight, build]
+    needs: [preflight, build, coverage]
     if: needs.preflight.outputs.resume == 'false'
     permissions:
       contents: read
@@ -775,6 +823,7 @@ jobs:
       version: ${{ inputs.version }}
       qualification-only: ${{ inputs.qualification-only }}
       test-results-pattern: test-results-*
+      coverage-evidence-artifact: ${{ needs.coverage.outputs.evidence-artifact }}
 
   candidate:
     needs: [preflight, qualification]
@@ -788,6 +837,7 @@ jobs:
     with:
       version: ${{ inputs.version }}
       packages-artifact: packages
+      evidence-artifact: ${{ needs.qualification.outputs.evidence-artifact }}
 
   publish:
     needs: [preflight, candidate]
@@ -831,6 +881,7 @@ jobs:
     if: ${{ !cancelled() && needs.publish.result == 'success' }}
     permissions:
       contents: read
+      attestations: read
       pages: write
       id-token: write
     uses: doka-labs/workflows/.github/workflows/api-reference.yml@<commit-sha> # v<version>
@@ -851,6 +902,85 @@ The tool writes the site sources into `.docfx/` of the checkout: `docfx.json`,
 has `.docfx/` fails, and nothing else of the checkout changes. DocFX builds
 with warnings as errors, so a missing XML comment or a broken link fails the
 run.
+
+#### Quality dashboard
+
+A repository with `.github/quality-dashboard.json` gets a `Quality` section
+in the same site:
+
+```json
+{
+  "schemaVersion": 1,
+  "enabled": true,
+  "includePrereleases": true,
+  "publishSourceText": false
+}
+```
+
+Every field is required. `includePrereleases` adds pre-releases to the
+history; `publishSourceText` publishes the text of the measured source files
+of each release, read from that release's commit, and belongs only in a
+public repository. The file holds presentation only: thresholds live in
+`.github/coverage-policy.json`.
+
+The evidence travels with the release:
+
+1. `coverage-gate.yml` in the release run measures the candidate and uploads
+   `coverage-evidence.json`.
+2. `release-qualification.yml` checks that the evidence is this candidate's
+   (repository, commit, tree, version, run, tool commit, passed gate, policy
+   of the checkout), compares the totals with the nearest lower release of
+   the same line that has evidence and fails when the drop exceeds
+   `regression` of the coverage policy, writes `quality-evidence.json` (test
+   and gate results, the comparison) and attests both files by digest.
+   Totals are compared only for the same assemblies; otherwise the common
+   assemblies are shown and nothing is enforced.
+3. `release-candidate.yml` lists both files in `candidate.json` and stages
+   them as release assets; publication accepts them only with the attested
+   digests.
+
+The site is built from the release assets alone. For each release the
+workflow verifies the provenance attestation of `candidate.json` and the
+digest of each evidence file against it; a release that names evidence it
+cannot verify fails the build and the published site is kept. A release
+without evidence, such as every release before the dashboard was enabled, is
+shown as a gap; nothing is added to an immutable release.
+
+The pages show coverage per assembly and class with the floors of that
+release, a treemap and hotspots, the history with a comparison of any two
+releases, every measured line with a link to the file at the release's
+commit, test executions per project, the gates and the provenance of the
+numbers. Each page holds a table of the documentation release that needs no
+JavaScript. Charts use Apache ECharts 6.1.0, which the site serves itself;
+`tools/quality_dashboard/assets/vendor/echarts.lock.json` names its source and
+digests. To update it, replace the three files from the new npm package,
+update the lock file and run the tool tests.
+
+The release that owns the site is the highest stable one. When another
+release is published (a maintenance release, or a pre-release after a stable
+release) and the owner has a dashboard, the workflow also builds the owner's
+site again, so its history shows the new release. The owner's site is built
+in the configuration its attested qualification records for its packages;
+`pack-configuration` applies to the released tag, and to an owner qualified
+before 0.6.0. Each build decides from the current release list whether its
+tag is deployed. If a release is published
+between the build and the deployment, the deployment stops and the run fails;
+run the job again to build from the current releases. The caller grants
+`attestations: read` in addition to the Pages permissions.
+
+Badges for the documentation release:
+
+```markdown
+[![Line coverage](https://<owner>.github.io/<repository>/quality/badges/line-coverage.svg)](https://<owner>.github.io/<repository>/quality/coverage.html)
+[![Branch coverage](https://<owner>.github.io/<repository>/quality/badges/branch-coverage.svg)](https://<owner>.github.io/<repository>/quality/coverage.html)
+[![Quality gate](https://<owner>.github.io/<repository>/quality/badges/quality-gate.svg)](https://<owner>.github.io/<repository>/quality/gates.html)
+```
+
+A preview with synthetic releases needs no token: generate site sources with
+`python3 -m tools.quality_dashboard preview --stage <directory with docfx.json and toc.yml>`,
+build them with DocFX and serve `_site` with
+`python3 -m http.server --bind 127.0.0.1 --directory <stage>/_site`. Its
+numbers are invented and its repository is named `doka-labs/Fixture`.
 
 Documents keep relative links to any file of the repository, which the
 checkers read. In the copy, a link to a repository file the site does not

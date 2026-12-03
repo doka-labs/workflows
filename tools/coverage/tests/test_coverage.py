@@ -21,11 +21,12 @@ def report(lines, assembly="Doka.Core", class_name="Doka.Core.Thing", source="/w
             "</packages></coverage>")
 
 
-def policy(line=80, branch=50, critical=(), max_age=None):
+def policy(line=80, branch=50, critical=(), max_age=None, patch=None, regression=None):
     return {"schemaVersion": 1, "evidenceMaxAgeSeconds": max_age,
             "assemblies": [{"name": "Doka.Core", "minimumLinePercent": line, "minimumBranchPercent": branch}],
             "criticalClasses": [{"assembly": "Doka.Core", "name": name, "minimumLinePercent": floor,
-                                 "minimumBranchPercent": None} for name, floor in critical]}
+                                 "minimumBranchPercent": None} for name, floor in critical],
+            "patch": patch, "regression": regression}
 
 
 class CoverageTests(unittest.TestCase):
@@ -207,6 +208,447 @@ class PolicyTests(unittest.TestCase):
 
         # Assert
         self.assertIn("belong to a policy assembly", str(raised.exception))
+
+
+class PolicyBlockTests(unittest.TestCase):
+    def failure(self, value):
+        with self.assertRaises(coverage.CoverageError) as raised:
+            coverage.parse_policy(json.dumps(value))
+
+        return str(raised.exception)
+
+    def test_policy_with_both_blocks_is_accepted(self):
+        # Arrange
+        value = policy(patch={"minimumLinePercent": 80, "minimumBranchPercent": 70},
+                       regression={"maximumLineDropPercentagePoints": 0, "maximumBranchDropPercentagePoints": 1.5})
+
+        # Act
+        parsed = coverage.parse_policy(json.dumps(value))
+
+        # Assert
+        self.assertEqual(value, parsed)
+
+    def test_policy_without_the_patch_field_fails(self):
+        # Arrange
+        value = policy()
+        del value["patch"]
+
+        # Act
+        message = self.failure(value)
+
+        # Assert
+        self.assertIn("with exactly: assemblies, criticalClasses, evidenceMaxAgeSeconds, patch, regression", message)
+
+    def test_null_inside_a_patch_block_fails(self):
+        # Arrange
+        value = policy(patch={"minimumLinePercent": 80, "minimumBranchPercent": None})
+
+        # Act
+        message = self.failure(value)
+
+        # Assert
+        self.assertIn("patch minimumBranchPercent must be above 0 and at most 100.", message)
+
+    def test_zero_patch_floor_fails(self):
+        # Arrange
+        value = policy(patch={"minimumLinePercent": 0, "minimumBranchPercent": 70})
+
+        # Act
+        message = self.failure(value)
+
+        # Assert
+        self.assertIn("patch minimumLinePercent must be above 0 and at most 100.", message)
+
+    def test_negative_regression_drop_fails(self):
+        # Arrange
+        value = policy(regression={"maximumLineDropPercentagePoints": -1, "maximumBranchDropPercentagePoints": 0})
+
+        # Act
+        message = self.failure(value)
+
+        # Assert
+        self.assertIn("regression maximumLineDropPercentagePoints must be from 0 to 100.", message)
+
+    def test_regression_block_with_another_field_fails(self):
+        # Arrange
+        value = policy(regression={"maximumLineDropPercentagePoints": 1, "maximumBranchDropPercentagePoints": 1,
+                                   "mode": "enforce"})
+
+        # Act
+        message = self.failure(value)
+
+        # Assert
+        self.assertIn("regression must be null or contain exactly", message)
+
+    def test_repeated_name_fails(self):
+        # Arrange
+        text = json.dumps(policy()).replace('"patch": null', '"patch": null, "patch": null')
+
+        # Act
+        with self.assertRaises(coverage.CoverageError) as raised:
+            coverage.parse_policy(text)
+
+        # Assert
+        self.assertIn("repeats the name patch", str(raised.exception))
+
+
+class FakeApi:
+    """Answers the branch and contents requests of read_base_policy from a branch state and file bytes."""
+
+    def __init__(self, content=None, protected=True):
+        self.content, self.protected, self.routes = content, protected, []
+
+    def request(self, route, *arguments, **options):
+        import base64
+        import hashlib
+
+        from tools.release_lines.github import GitHubError
+
+        self.routes.append(route)
+        if "/branches/" in route:
+            return {"name": "main", "protected": self.protected, "commit": {"sha": "a" * 40}}
+
+        if self.content is None:
+            raise GitHubError("GitHub request returned an unsuccessful HTTP status.", code="github_http_error",
+                              http_status=404)
+
+        blob = hashlib.sha1(b"blob " + str(len(self.content)).encode("ascii") + b"\0" + self.content).hexdigest()
+        return {"type": "file", "path": coverage.POLICY_PATH, "encoding": "base64", "sha": blob,
+                "content": base64.b64encode(self.content).decode("ascii")}
+
+
+class BaseThresholdTests(unittest.TestCase):
+    def base(self, value):
+        return coverage.base_thresholds(json.dumps(value))
+
+    def test_floor_lowered_in_the_pull_request_keeps_the_value_of_the_base_branch(self):
+        # Arrange
+        own = policy(line=10, branch=10)
+
+        # Act
+        held = coverage.protect(own, self.base(policy(line=90, branch=80)))
+
+        # Assert
+        self.assertEqual({"name": "Doka.Core", "minimumLinePercent": 90, "minimumBranchPercent": 80},
+                         held["assemblies"][0])
+
+    def test_floor_raised_in_the_pull_request_takes_effect_after_the_merge(self):
+        # Arrange
+        own = policy(line=95)
+
+        # Act
+        held = coverage.protect(own, self.base(policy(line=90)))
+
+        # Assert
+        self.assertEqual(90, held["assemblies"][0]["minimumLinePercent"])
+
+    def test_assembly_added_in_the_pull_request_uses_its_own_floor(self):
+        # Arrange
+        own = policy()
+        own["assemblies"].append({"name": "Doka.New", "minimumLinePercent": 70, "minimumBranchPercent": None})
+
+        # Act
+        held = coverage.protect(own, self.base(policy()))
+
+        # Assert
+        self.assertEqual({"name": "Doka.New", "minimumLinePercent": 70, "minimumBranchPercent": None},
+                         held["assemblies"][1])
+
+    def test_assembly_removed_in_the_pull_request_is_not_required(self):
+        # Arrange
+        base = policy()
+        base["assemblies"].append({"name": "Doka.Old", "minimumLinePercent": 70, "minimumBranchPercent": None})
+
+        # Act
+        held = coverage.protect(policy(), self.base(base))
+
+        # Assert
+        self.assertEqual(["Doka.Core"], [entry["name"] for entry in held["assemblies"]])
+
+    def test_critical_class_floor_lowered_in_the_pull_request_keeps_the_value_of_the_base_branch(self):
+        # Arrange
+        own = policy(critical=[("Doka.Core.Thing", 50)])
+
+        # Act
+        held = coverage.protect(own, self.base(policy(critical=[("Doka.Core.Thing", 98)])))
+
+        # Assert
+        self.assertEqual(98, held["criticalClasses"][0]["minimumLinePercent"])
+
+    def test_age_bound_removed_in_the_pull_request_keeps_the_value_of_the_base_branch(self):
+        # Arrange
+        own = policy(max_age=None)
+
+        # Act
+        held = coverage.protect(own, self.base(policy(max_age=600)))
+
+        # Assert
+        self.assertEqual(600, held["evidenceMaxAgeSeconds"])
+
+    def test_patch_block_removed_in_the_pull_request_keeps_the_value_of_the_base_branch(self):
+        # Arrange
+        block = {"minimumLinePercent": 80, "minimumBranchPercent": 70}
+
+        # Act
+        held = coverage.protect(policy(patch=None), self.base(policy(patch=block)))
+
+        # Assert
+        self.assertEqual(block, held["patch"])
+
+    def test_base_branch_without_the_new_blocks_leaves_the_patch_block_of_the_pull_request(self):
+        # Arrange
+        block = {"minimumLinePercent": 80, "minimumBranchPercent": 70}
+        base = policy(line=90)
+        del base["patch"], base["regression"]
+
+        # Act
+        held = coverage.protect(policy(line=10, patch=block), self.base(base))
+
+        # Assert
+        self.assertEqual((block, 90), (held["patch"], held["assemblies"][0]["minimumLinePercent"]))
+
+    def test_regression_block_is_not_taken_from_the_base_branch(self):
+        # Arrange
+        block = {"maximumLineDropPercentagePoints": 1, "maximumBranchDropPercentagePoints": 1}
+
+        # Act
+        held = coverage.protect(policy(regression=None), self.base(policy(regression=block)))
+
+        # Assert
+        self.assertIsNone(held["regression"])
+
+    def test_pull_request_without_a_policy_on_the_base_branch_keeps_its_own(self):
+        # Arrange
+        own = policy(line=10)
+
+        # Act
+        held = coverage.protect(own, None)
+
+        # Assert
+        self.assertEqual(own, held)
+
+    def test_invalid_floor_on_the_base_branch_fails(self):
+        # Arrange
+        base = policy(line=0)
+
+        # Act
+        with self.assertRaises(coverage.CoverageError) as raised:
+            self.base(base)
+
+        # Assert
+        self.assertIn("minimumLinePercent must be above 0", str(raised.exception))
+
+    def test_policy_is_read_at_the_head_of_the_protected_base_branch(self):
+        # Arrange
+        api = FakeApi(json.dumps(policy(line=90)).encode("utf-8"))
+
+        # Act
+        base = coverage.read_base_policy(api, "doka-labs/Example", "refs/heads/main")
+
+        # Assert
+        self.assertEqual((90, f"repos/doka-labs/Example/contents/.github/coverage-policy.json?ref={'a' * 40}"),
+                         (base["assemblies"][0]["minimumLinePercent"], api.routes[1]))
+
+    def test_base_branch_without_a_policy_file_gives_no_thresholds(self):
+        # Arrange
+        api = FakeApi(None)
+
+        # Act
+        base = coverage.read_base_policy(api, "doka-labs/Example", "refs/heads/main")
+
+        # Assert
+        self.assertIsNone(base)
+
+    def test_unprotected_base_branch_fails(self):
+        # Arrange
+        api = FakeApi(json.dumps(policy()).encode("utf-8"), protected=False)
+
+        # Act
+        with self.assertRaises(coverage.CoverageError) as raised:
+            coverage.read_base_policy(api, "doka-labs/Example", "refs/heads/main")
+
+        # Assert
+        self.assertIn("refs/heads/main is not protected", str(raised.exception))
+
+
+class RetainTests(unittest.TestCase):
+    MEASURED = {"Doka.Core": {("src/Core/Thing.cs", "Doka.Core.Thing", 1): coverage.Line(True)}}
+
+    def base(self, value):
+        return coverage.base_thresholds(json.dumps(value))
+
+    def test_critical_class_dropped_from_the_policy_keeps_its_floor_while_it_is_measured(self):
+        # Arrange
+        base = self.base(policy(critical=[("Doka.Core.Thing", 98)]))
+
+        # Act
+        held = coverage.retain(policy(), base, self.MEASURED)
+
+        # Assert
+        self.assertEqual([{"assembly": "Doka.Core", "name": "Doka.Core.Thing", "minimumLinePercent": 98,
+                           "minimumBranchPercent": None}], held["criticalClasses"])
+
+    def test_critical_class_that_is_no_longer_measured_can_be_dropped(self):
+        # Arrange
+        base = self.base(policy(critical=[("Doka.Core.Gone", 98)]))
+
+        # Act
+        held = coverage.retain(policy(), base, self.MEASURED)
+
+        # Assert
+        self.assertEqual([], held["criticalClasses"])
+
+    def test_assembly_dropped_from_the_policy_keeps_its_floors_while_it_is_measured(self):
+        # Arrange
+        base = policy()
+        base["assemblies"].append({"name": "Doka.More", "minimumLinePercent": 70, "minimumBranchPercent": None})
+        measured = {**self.MEASURED, "Doka.More": {("src/More/More.cs", "Doka.More.More", 1): coverage.Line(True)}}
+
+        # Act
+        held = coverage.retain(policy(), self.base(base), measured)
+
+        # Assert
+        self.assertEqual(["Doka.Core", "Doka.More"], [entry["name"] for entry in held["assemblies"]])
+
+    def test_assembly_that_is_no_longer_measured_can_be_dropped(self):
+        # Arrange
+        base = policy()
+        base["assemblies"].append({"name": "Doka.Old", "minimumLinePercent": 70, "minimumBranchPercent": None})
+
+        # Act
+        held = coverage.retain(policy(), self.base(base), self.MEASURED)
+
+        # Assert
+        self.assertEqual(["Doka.Core"], [entry["name"] for entry in held["assemblies"]])
+
+    def test_dropped_floor_of_a_measured_class_still_fails_the_gate(self):
+        # Arrange
+        merged = {"Doka.Core": {("src/Core/Thing.cs", "Doka.Core.Thing", 1): coverage.Line(True),
+                                ("src/Core/Thing.cs", "Doka.Core.Thing", 2): coverage.Line(False)}}
+        held = coverage.retain(policy(line=50, branch=None), self.base(policy(line=50, branch=None,
+                                                                            critical=[("Doka.Core.Thing", 98)])),
+                               merged)
+
+        # Act
+        result = coverage.evaluate(merged, held, ["Doka.Core"])
+
+        # Assert
+        self.assertEqual(["critical class Doka.Core.Thing line coverage 50.00% is below 98.00%."],
+                         result["findings"][1]["problems"])
+
+    def test_pull_request_without_a_policy_on_the_base_branch_keeps_its_own(self):
+        # Arrange
+        own = policy()
+
+        # Act
+        held = coverage.retain(own, None, self.MEASURED)
+
+        # Assert
+        self.assertEqual(own, held)
+
+
+class FloorBoundaryTests(unittest.TestCase):
+    def test_gate_accepts_an_assembly_exactly_at_a_decimal_floor(self):
+        # Arrange
+        lines = [coverage.Line(index < 901) for index in range(1000)]
+
+        # Act
+        _, errors = coverage.measure("Doka.Core", lines, 90.1, None)
+
+        # Assert
+        self.assertEqual([], errors)
+
+    def test_gate_rejects_an_assembly_one_line_below_a_decimal_floor(self):
+        # Arrange
+        lines = [coverage.Line(index < 900) for index in range(1000)]
+
+        # Act
+        _, errors = coverage.measure("Doka.Core", lines, 90.1, None)
+
+        # Assert
+        self.assertEqual(["Doka.Core line coverage 90.00% is below 90.10%."], errors)
+
+
+class ReportNumberTests(unittest.TestCase):
+    def failure(self, text):
+        with tempfile.TemporaryDirectory() as directory:
+            Path(directory, "a.cobertura.xml").write_text(text, encoding="utf-8")
+            with self.assertRaises(coverage.CoverageError) as raised:
+                coverage.verify(Path(directory), policy(branch=None), ["Doka.Core"], now=NOW)
+
+        return str(raised.exception)
+
+    def test_hits_that_are_not_a_number_fail_with_the_report(self):
+        # Arrange
+        text = report([(1, "many", 0, 0)])
+
+        # Act
+        message = self.failure(text)
+
+        # Assert
+        self.assertEqual("a.cobertura.xml has an invalid hits value.", message)
+
+    def test_line_number_zero_fails(self):
+        # Arrange
+        text = report([(0, 1, 0, 0)])
+
+        # Act
+        message = self.failure(text)
+
+        # Assert
+        self.assertEqual("a.cobertura.xml has an invalid line number value.", message)
+
+    def test_timestamp_that_is_not_a_number_fails_with_the_report(self):
+        # Arrange
+        text = report([(1, 1, 0, 0)], timestamp="soon")
+
+        # Act
+        with tempfile.TemporaryDirectory() as directory:
+            Path(directory, "a.cobertura.xml").write_text(text, encoding="utf-8")
+            with self.assertRaises(coverage.CoverageError) as raised:
+                coverage.verify(Path(directory), policy(branch=None, max_age=60), ["Doka.Core"], now=NOW)
+
+        # Assert
+        self.assertEqual("a.cobertura.xml has no valid timestamp.", str(raised.exception))
+
+
+class ShippedAssemblyTests(unittest.TestCase):
+    def read(self, text):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory, "release-policy.json")
+            path.write_text(text, encoding="utf-8")
+            return coverage.shipped_assemblies(path)
+
+    def test_release_packages_are_the_shipped_assemblies(self):
+        # Arrange
+        text = json.dumps({"release": {"packages": ["Doka.Core"]}})
+
+        # Act
+        shipped = self.read(text)
+
+        # Assert
+        self.assertEqual(["Doka.Core"], shipped)
+
+    def test_release_policy_without_packages_fails_with_a_diagnosis(self):
+        # Arrange
+        text = json.dumps({"release": {}})
+
+        # Act
+        with self.assertRaises(coverage.CoverageError) as raised:
+            self.read(text)
+
+        # Assert
+        self.assertEqual("Cannot read release.packages of release-policy.json.", str(raised.exception))
+
+    def test_missing_release_policy_names_no_assemblies(self):
+        # Arrange
+        path = Path(tempfile.gettempdir(), "no-such-release-policy.json")
+
+        # Act
+        shipped = coverage.shipped_assemblies(path)
+
+        # Assert
+        self.assertEqual([], shipped)
 
 
 class ConditionValueTests(unittest.TestCase):
