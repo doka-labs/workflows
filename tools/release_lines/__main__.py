@@ -80,7 +80,8 @@ def main(argv: list[str] | None = None) -> int:
     try:
         if args.command == "check":
             if args.pull_request:
-                authority = coordinator.observe_authority(GitHub(), args.repository, allow_missing=True)
+                authority = coordinator.observe_pull_request_authority(GitHub(), args.repository, ("lines",),
+                                                                     allow_missing=True)
                 policy.check_pr_base(authority["policy"], args.line)
 
             root = args.root.resolve()
@@ -105,7 +106,8 @@ def main(argv: list[str] | None = None) -> int:
 
         if args.command == "pr-qualification":
             api = GitHub()
-            authority = coordinator.observe_authority(api, environment.get("GITHUB_REPOSITORY", ""))
+            authority = coordinator.observe_pull_request_authority(api, environment.get("GITHUB_REPOSITORY", ""),
+                                                                   ("lines", "qualification"))
             event = json.loads(Path(environment["GITHUB_EVENT_PATH"]).read_text(encoding="utf-8"))
             tree, predicate = qualification.pr_predicate(api, authority["policy"], environment, event,
                                                          args.root.resolve())

@@ -388,8 +388,11 @@ PDBs against their assemblies, the exact pin
 between packages that share internals, an isolated consumer per package that
 must restore the exact bytes without test tooling or
 `Microsoft.CodeAnalysis.PublicApiAnalyzers` in its graph, and a validated SBOM
-per package. The caller's build job uploads every `.nupkg` and `.snupkg` as
-one artifact and passes the packed version.
+per package. The checks use the release policy of the checkout, so a pull
+request that adds a package or updates the policy is checked against its own
+policy; the release candidate repeats them against the policy on `main`. The
+caller's build job uploads every `.nupkg` and `.snupkg` as one artifact and
+passes the packed version.
 Use a Linux x64 runner for the pinned SBOM tool. The symbol check runs with
 the SDK selected by the product's `global.json`.
 

@@ -105,8 +105,8 @@ def protected_head(api, repository: str, source_ref: str) -> str:
     return commit
 
 
-def observe_authority(api, repository: str, *, allow_missing: bool = False) -> dict:
-    """Read the release policy from the current head of protected main; policy is None only if allowed."""
+def _observe(api, repository: str, parse, *, allow_missing: bool) -> dict:
+    """Read and parse the release policy at the current head of protected main."""
     commit = protected_head(api, repository, policies.AUTHORITY_REF)
     try:
         raw = read_source(api, repository, policies.POLICY_PATH, commit)
@@ -117,11 +117,25 @@ def observe_authority(api, repository: str, *, allow_missing: bool = False) -> d
         raise
 
     try:
-        policy = policies.parse_policy(raw, repository=repository)
+        policy = parse(raw)
     except policies.PolicyError as error:
         raise GitHubError(f"Release policy on main is invalid: {error}", code="policy_invalid") from error
 
     return {"policy": policy, "commit": commit}
+
+
+def observe_authority(api, repository: str, *, allow_missing: bool = False) -> dict:
+    """Read the release policy from the current head of protected main; policy is None only if allowed."""
+    return _observe(api, repository, lambda raw: policies.parse_policy(raw, repository=repository),
+                    allow_missing=allow_missing)
+
+
+def observe_pull_request_authority(api, repository: str, sections: tuple[str, ...], *,
+                                   allow_missing: bool = False) -> dict:
+    """Read only the named sections of main's policy for a pull request check; policy is None only if allowed."""
+    return _observe(api, repository,
+                    lambda raw: policies.parse_pull_request_authority(raw, repository=repository, sections=sections),
+                    allow_missing=allow_missing)
 
 
 def require_coordinator_identity(authority: dict, environment: dict) -> None:

@@ -575,5 +575,129 @@ class CandidateGateWorkflowTests(unittest.TestCase):
         self.assertEqual(2, len(result["qualification"]["gates"]))
 
 
+def previous_schema():
+    """The example as a policy of workflows 0.6, before release.metadata and release.packageRules."""
+    value = example()
+    del value["release"]["metadata"]
+    del value["release"]["packageRules"]
+    return value
+
+
+class PullRequestAuthorityTests(unittest.TestCase):
+    def test_previous_schema_on_main_yields_lines_and_gates(self):
+        # Arrange
+        raw = json.dumps(previous_schema())
+
+        # Act
+        authority = policy.parse_pull_request_authority(raw, repository="doka-labs/Example",
+                                                        sections=("lines", "qualification"))
+
+        # Assert
+        self.assertEqual((example()["lines"], example()["qualification"], "doka-labs/Example"),
+                         (authority["lines"], authority["qualification"], authority["repository"]))
+
+    def test_previous_schema_on_main_fails_the_complete_validation(self):
+        # Arrange
+        raw = json.dumps(previous_schema())
+
+        # Act
+        with self.assertRaises(policy.PolicyError) as raised:
+            policy.parse_policy(raw, repository="doka-labs/Example")
+
+        # Assert
+        self.assertIn("Release must contain exactly these fields", str(raised.exception))
+
+    def test_pr_base_accepts_a_registered_line_of_the_previous_schema(self):
+        # Arrange
+        authority = policy.parse_pull_request_authority(json.dumps(previous_schema()), repository="doka-labs/Example",
+                                                        sections=("lines",))
+
+        # Act
+        accepted = policy.check_pr_base(authority, "refs/heads/main")
+        with self.assertRaises(policy.PolicyError) as raised:
+            policy.check_pr_base(authority, "refs/heads/feature/x")
+
+        # Assert
+        self.assertIsNone(accepted)
+        self.assertIn("not a registered line", str(raised.exception))
+
+    def test_invalid_read_section_fails(self):
+        for section, mutate, message in (
+                ("lines", lambda value: value["lines"][0].update(role="feature"), "Release-line role"),
+                ("qualification", lambda value: value["qualification"].update(gates=[]), "nonempty gates")):
+            with self.subTest(section=section):
+                # Arrange
+                value = previous_schema()
+                mutate(value)
+
+                # Act
+                with self.assertRaises(policy.PolicyError) as raised:
+                    policy.parse_pull_request_authority(json.dumps(value), repository="doka-labs/Example",
+                                                        sections=(section,))
+
+                # Assert
+                self.assertIn(message, str(raised.exception))
+
+    def test_unread_section_is_not_validated(self):
+        # Arrange
+        value = previous_schema()
+        value["release"] = {"unknown": True}
+
+        # Act
+        authority = policy.parse_pull_request_authority(json.dumps(value), repository="doka-labs/Example",
+                                                        sections=("lines",))
+
+        # Assert
+        self.assertEqual({"repository", "lines"}, set(authority))
+
+    def test_identity_of_main_is_still_required(self):
+        for mutate, message in (
+                (lambda value: value.update(repository="doka-labs/Other"), "not to doka-labs/Example"),
+                (lambda value: value.update(schemaVersion=2), "schemaVersion 1"),
+                (lambda value: value.update(authorityRef="refs/heads/other"), "authorityRef"),
+                (lambda value: value.pop("revision"), "only known top-level fields"),
+                (lambda value: value.update(extra=1), "only known top-level fields")):
+            with self.subTest(message=message):
+                # Arrange
+                value = previous_schema()
+                mutate(value)
+
+                # Act
+                with self.assertRaises(policy.PolicyError) as raised:
+                    policy.parse_pull_request_authority(json.dumps(value), repository="doka-labs/Example",
+                                                        sections=("lines",))
+
+                # Assert
+                self.assertIn(message, str(raised.exception))
+
+    def test_missing_or_unknown_section_fails(self):
+        for section, remove, message in (("lines", True, "has no lines section"),
+                                         ("release", False, "cannot read the release section")):
+            with self.subTest(section=section):
+                # Arrange
+                value = previous_schema()
+                if remove:
+                    del value[section]
+
+                # Act
+                with self.assertRaises(policy.PolicyError) as raised:
+                    policy.parse_pull_request_authority(json.dumps(value), repository="doka-labs/Example",
+                                                        sections=(section,))
+
+                # Assert
+                self.assertIn(message, str(raised.exception))
+
+    def test_duplicate_property_fails(self):
+        # Arrange
+        raw = json.dumps(previous_schema())[:-1] + ', "lines": []}'
+
+        # Act
+        with self.assertRaises(policy.PolicyError) as raised:
+            policy.parse_pull_request_authority(raw, repository="doka-labs/Example", sections=("lines",))
+
+        # Assert
+        self.assertIn("duplicate property: lines", str(raised.exception))
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -33,7 +33,8 @@ permissions:
 jobs:
   packages:
     name: Packages
-    # WHY: actions read downloads this run's packages artifact; contents read reads the release policy on main.
+    # WHY: actions read downloads this run's packages artifact; contents read checks out the repository and its
+    # release policy.
     permissions:
       contents: read
       actions: read

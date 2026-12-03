@@ -12,7 +12,7 @@ from tools.release_lines import attestation
 from tools.release_lines.coordinator import observe_authority
 from tools.release_lines.toolchain import target_frameworks
 from tools.release_lines.github import GitHub, GitHubError
-from tools.release_lines.policy import PolicyError
+from tools.release_lines.policy import PolicyError, load_policy
 from tools.release_publication import consumers, nuget, packages, publication, self_release
 
 
@@ -178,7 +178,11 @@ def main(argv: list[str] | None = None) -> int:
         if args.command == "package-check":
             root, directory = args.root.resolve(), args.packages.resolve()
             repository = environment["GITHUB_REPOSITORY"]
-            policy = observe_authority(api, repository)["policy"]
+            # WHY: The checked-out policy is the one the change under review brings along, and it already passed
+            # the policy check of the same pull request. main's policy cannot describe a pull request that adds
+            # a package or takes a new policy schema. The candidate runs the same package checks against main's
+            # policy before anything is published, so this check grants nothing.
+            policy = load_policy(root, repository=repository)
             inventory, _ = publication.check_packages(policy, root, directory, args.version, repository,
                                                       environment["GITHUB_SHA"], args.probes.resolve())
             # WHY: The same isolated consumers and SBOM checks as the candidate: the candidate bytes restore

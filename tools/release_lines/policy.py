@@ -305,6 +305,11 @@ def _qualification(value: Any) -> None:
         projects.add(project)
 
 
+# WHY: The sections of main's policy a pull request check may read, each with the validator of the complete
+# policy; see parse_pull_request_authority.
+PULL_REQUEST_SECTIONS = {"lines": _lines, "qualification": _qualification}
+
+
 def _author(value: Any) -> bool:
     """Accept one single-line author name that survives the nuspec's comma-separated list."""
     # WHY: pack writes the semicolon-separated Authors property as a comma-separated <authors> list (measured
@@ -340,9 +345,8 @@ def _package_rules(value: Any) -> None:
         raise PolicyError("Release packageRules must be true or false.")
 
 
-def validate_policy(value: Any, *, repository: str | None = None) -> dict:
-    """Validate a complete policy; with `repository`, also require that it belongs to that repository."""
-    policy = _object(value, POLICY_FIELDS, "Release policy")
+def _identity(policy: dict, repository: str | None) -> None:
+    """Validate the schema version, revision, repository and authority ref of a policy object."""
     if type(policy["schemaVersion"]) is not int or policy["schemaVersion"] != 1:
         raise PolicyError("Release policy requires integer schemaVersion 1.")
 
@@ -358,6 +362,11 @@ def validate_policy(value: Any, *, repository: str | None = None) -> dict:
     if policy["authorityRef"] != AUTHORITY_REF:
         raise PolicyError(f"Release policy authorityRef must be {AUTHORITY_REF}.")
 
+
+def validate_policy(value: Any, *, repository: str | None = None) -> dict:
+    """Validate a complete policy; with `repository`, also require that it belongs to that repository."""
+    policy = _object(value, POLICY_FIELDS, "Release policy")
+    _identity(policy, repository)
     release = _object(policy["release"], RELEASE_FIELDS, "Release")
     if not isinstance(release["workflowPath"], str) or WORKFLOW.fullmatch(release["workflowPath"]) is None:
         raise PolicyError("Release workflowPath must be a path below .github/workflows/.")
@@ -397,17 +406,49 @@ def _unique_object(pairs: list[tuple[str, Any]]) -> dict:
     return result
 
 
-def parse_policy(data: bytes | str, *, repository: str | None = None) -> dict:
-    """Parse and validate policy bytes, for example as read from the authority ref through the API."""
+def _decode(data: bytes | str) -> Any:
+    """Decode policy bytes of at most 1 MiB and reject duplicate JSON names."""
     if len(data) > MAX_POLICY_BYTES:
         raise PolicyError("Release policy exceeds 1 MiB.")
 
     try:
-        value = json.loads(data, object_pairs_hook=_unique_object)
+        return json.loads(data, object_pairs_hook=_unique_object)
     except (ValueError, UnicodeError, TypeError) as error:
         raise PolicyError("Release policy is not valid JSON.") from error
 
-    return validate_policy(value, repository=repository)
+
+def parse_policy(data: bytes | str, *, repository: str | None = None) -> dict:
+    """Parse and validate policy bytes, for example as read from the authority ref through the API."""
+    return validate_policy(_decode(data), repository=repository)
+
+
+def parse_pull_request_authority(data: bytes | str, *, repository: str, sections: tuple[str, ...]) -> dict:
+    """Parse the identity and the named sections of main's policy that a pull request check relies on."""
+    # WHY: A pull request check reads main's policy so that the change under review cannot register its own base
+    # line or drop the gates it is held to; the base line comes from `lines` and the gates from `qualification`.
+    # It validates only those sections because main still carries the policy of the previous workflows version
+    # while the pull request that updates the policy to a new schema is open. A complete validation rejected
+    # that pull request in its own checks, so no repository could take a version that changes the schema.
+    value = _decode(data)
+    if not isinstance(value, dict) or not POLICY_FIELDS >= set(value) >= {"schemaVersion", "revision",
+                                                                           "repository", "authorityRef"}:
+        raise PolicyError("Release policy must be an object with schemaVersion, revision, repository and "
+                          "authorityRef and only known top-level fields.")
+
+    _identity(value, repository)
+    authority = {"repository": value["repository"]}
+    for section in sections:
+        validator = PULL_REQUEST_SECTIONS.get(section)
+        if validator is None:
+            raise PolicyError(f"A pull request check cannot read the {section} section of the policy on main.")
+
+        if section not in value:
+            raise PolicyError(f"Release policy has no {section} section.")
+
+        validator(value[section])
+        authority[section] = copy.deepcopy(value[section])
+
+    return authority
 
 
 def load_policy(root: Path, *, repository: str | None = None) -> dict:
@@ -446,10 +487,7 @@ def select_line(policy: dict, source_ref: str, version: str | None = None, *, pu
     if purpose not in PURPOSES:
         raise PolicyError(f"Line selection purpose must be one of: {', '.join(PURPOSES)}.")
 
-    line = next((entry for entry in validate_policy(policy)["lines"] if entry["sourceRef"] == source_ref), None)
-    if line is None or line["state"] not in PURPOSES[purpose]:
-        raise PolicyError(f"{source_ref} is not a registered line eligible for {purpose}.")
-
+    line = _eligible_line(validate_policy(policy)["lines"], source_ref, purpose)
     if version is not None:
         version_channel(line, version)
 
@@ -464,16 +502,28 @@ def lines_for(policy: dict, purpose: str) -> list[dict]:
     return [line for line in validate_policy(policy)["lines"] if line["state"] in PURPOSES[purpose]]
 
 
-def check_pr_base(policy: dict | None, base_ref: str) -> None:
-    """Allow pull requests only against registered lines; without a policy on main, only against main."""
+def _eligible_line(lines: list[dict], source_ref: str, purpose: str) -> dict:
+    """Return the validated line of a ref if its state admits the purpose."""
+    line = next((entry for entry in lines if entry["sourceRef"] == source_ref), None)
+    if line is None or line["state"] not in PURPOSES[purpose]:
+        raise PolicyError(f"{source_ref} is not a registered line eligible for {purpose}.")
+
+    return line
+
+
+def check_pr_base(authority: dict | None, base_ref: str) -> None:
+    """Allow pull requests only against registered lines; without a policy on main, only against main.
+
+    `authority` carries validated `lines`, as parse_pull_request_authority or validate_policy return them.
+    """
     # WHY: The first policy itself arrives through a pull request against main (as in NestedSet's check_pr).
-    if policy is None:
+    if authority is None:
         if base_ref != AUTHORITY_REF:
             raise PolicyError("Without a release policy on main, only main accepts pull requests.")
 
         return
 
-    select_line(policy, base_ref, purpose="pr")
+    _eligible_line(authority["lines"], base_ref, "pr")
 
 
 def freeze_line(policy: dict, source_ref: str, version: str, *, policy_commit: str,
