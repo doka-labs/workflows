@@ -1,3 +1,4 @@
+import json
 import tempfile
 import unittest
 from pathlib import Path
@@ -856,6 +857,62 @@ class PullRequestCommandAuthorityTests(unittest.TestCase):
         # Assert
         self.assertEqual(0, code)
         self.assertEqual({"repository", "lines", "qualification"}, set(predicate.call_args.args[1]))
+
+    def test_pr_qualification_takes_the_checkout_policy_while_main_has_none(self):
+        # Arrange
+        from tools.release_lines import __main__ as cli
+
+        api = self._api_without_policy_on_main()
+        root = self._checkout_with_policy()
+        event = root / "event.json"
+        event.write_text(json.dumps({"pull_request": {"base": {"ref": "main"}}}), encoding="utf-8")
+        environment = {"GITHUB_REPOSITORY": self.coordinator.REPOSITORY, "GITHUB_EVENT_PATH": str(event)}
+
+        # Act
+        with patch.dict(cli.os.environ, environment, clear=True), \
+                patch.object(cli, "GitHub", return_value=api), \
+                patch.object(cli.qualification, "pr_predicate", return_value=(TREE, {})) as predicate, \
+                patch.object(cli.attestation, "tree_subject", return_value=root / "subject"):
+            code = main(["pr-qualification", "--root", str(root), "--output", str(root)])
+
+        # Assert
+        self.assertEqual(0, code)
+        self.assertEqual(json.loads(self.coordinator.policy_bytes())["qualification"],
+                         predicate.call_args.args[1]["qualification"])
+
+    def test_pr_qualification_rejects_another_base_line_while_main_has_no_policy(self):
+        # Arrange
+        from tools.release_lines import __main__ as cli
+
+        api = self._api_without_policy_on_main()
+        root = self._checkout_with_policy()
+        event = root / "event.json"
+        event.write_text(json.dumps({"pull_request": {"base": {"ref": "maintenance/10.x"}}}), encoding="utf-8")
+        environment = {"GITHUB_REPOSITORY": self.coordinator.REPOSITORY, "GITHUB_EVENT_PATH": str(event)}
+
+        # Act
+        with patch.dict(cli.os.environ, environment, clear=True), \
+                patch.object(cli, "GitHub", return_value=api), \
+                patch.object(cli.qualification, "pr_predicate", return_value=(TREE, {})) as predicate:
+            code = main(["pr-qualification", "--root", str(root), "--output", str(root)])
+
+        # Assert
+        self.assertNotEqual(0, code)
+        predicate.assert_not_called()
+
+    def _api_without_policy_on_main(self):
+        routes = self.coordinator.base_routes()
+        routes[("GET", f"repos/{self.coordinator.REPOSITORY}/contents/.github/release-policy.json")] = GitHubError(
+            "missing", code="github_http_error", http_status=404)
+
+        return self.coordinator.FakeApi(routes)
+
+    def _checkout_with_policy(self):
+        root = Path(tempfile.mkdtemp())
+        (root / ".github").mkdir()
+        (root / ".github" / "release-policy.json").write_bytes(self.coordinator.policy_bytes())
+
+        return root
 
 
 if __name__ == "__main__":

@@ -88,22 +88,117 @@ def framework_rules(patterns: list[str], major: int, coupling: str) -> str:
     return rules
 
 
-def _template_ignores(block: str) -> list[str]:
-    """Return the dependency names of the template's own ignore rules."""
-    return [name.strip().strip("\"'") for name in re.findall(r"^      - dependency-name: ([^\n]+)$", block,
-                                                             re.MULTILINE)]
+NAME = re.compile(r"""[A-Za-z0-9_.*-]+|"[A-Za-z0-9_.*-]+"|'[A-Za-z0-9_.*-]+'""")
+
+
+def _ignore_extent(lines: list[str]) -> tuple[int, int] | None:
+    """Return the line range of the rules below a block's `ignore:` key, or None without that key."""
+    try:
+        start = [line.rstrip("\n") for line in lines].index("    ignore:") + 1
+    except ValueError:
+        return None
+
+    # WHY: A comment does not end a YAML block whatever its indentation, so the rules run to the last line that is
+    # indented below the key before the next key of the entry. The checker and the place where the generator adds
+    # its rules use this one range; with a range that ended at a comment the generator wrote its rules into the
+    # middle of a template rule, and the rest of that rule fell under the last generated one.
+    # https://yaml.org/spec/1.2.2/#3233-comments
+    end = start
+    for index in range(start, len(lines)):
+        line = lines[index].rstrip("\n")
+        if not line.strip() or line.strip().startswith("#"):
+            continue
+
+        if not line.startswith("      "):
+            break
+
+        end = index + 1
+
+    return start, end
+
+
+def _template_ignores(block: str) -> list[tuple[str, list[str]]]:
+    """Return the dependency name and the other lines of each of the template's own ignore rules."""
+    lines = block.splitlines()
+    extent = _ignore_extent(lines)
+    if extent is None:
+        return []
+
+    # WHY: The tools carry no YAML parser, so the rules are read in one narrow form and anything else is rejected
+    # instead of guessed: the name first, as a plain or quoted token, every other key indented below it, and
+    # comments on their own lines. A comment after the name was read as part of the name, and a rule read only up
+    # to its first blank line let a `versions` key after that line pass.
+    items: list[tuple[str, list[str]]] = []
+    for line in lines[extent[0]:extent[1]]:
+        if not line.strip() or line.strip().startswith("#"):
+            continue
+
+        if re.search(r"\s#", line):
+            raise DependabotError(f"Write the comment of a template ignore rule on its own line: {line.strip()}")
+
+        if line.startswith("      - "):
+            name = line[8:].removeprefix("dependency-name:").strip()
+            if not line[8:].startswith("dependency-name: ") or NAME.fullmatch(name) is None:
+                raise DependabotError("Every template ignore rule starts with '- dependency-name: <name>', the "
+                                      f"name plain or quoted: {line.strip()}")
+
+            items.append((name.strip("\"'"), []))
+        elif items and line.startswith("        ") and not line.strip().startswith("dependency-name:"):
+            items[-1][1].append(line.strip())
+        else:
+            raise DependabotError(f"Unexpected line in the template's ignore rules: {line.strip()}")
+
+    return items
+
+
+def _only_minor_and_patch(body: list[str]) -> bool:
+    """Tell whether an ignore rule restricts nothing but minor and patch updates."""
+    return (len(body) > 1 and body[0] == "update-types:"
+            and all(line in ("- version-update:semver-minor", "- version-update:semver-patch") for line in body[1:]))
+
+
+def _overlap(left: str, right: str) -> bool:
+    """Tell whether two dependency names with `*` wildcards can match the same package, ignoring case."""
+    # WHY: Dependabot applies every ignore rule whose name matches a dependency, and `*` stands for any run of
+    # characters, so a rule for Prefix.Package also governs a package the policy lists as Prefix.*.
+    # https://docs.github.com/en/code-security/reference/supply-chain-security/dependabot-options-reference#ignore
+    left, right = left.lower(), right.lower()
+    seen: set[tuple[int, int]] = set()
+    pending = [(0, 0)]
+    while pending:
+        a, b = pending.pop()
+        if (a, b) in seen:
+            continue
+
+        seen.add((a, b))
+        if a == len(left) and b == len(right):
+            return True
+
+        if a < len(left) and left[a] == "*":
+            pending.append((a + 1, b))
+            if b < len(right):
+                pending.append((a, b + 1))
+
+        if b < len(right) and right[b] == "*":
+            pending.append((a, b + 1))
+            if a < len(left):
+                pending.append((a + 1, b))
+
+        if a < len(left) and b < len(right) and left[a] == right[b] and left[a] != "*":
+            pending.append((a + 1, b + 1))
+
+    return False
 
 
 def with_rules(block: str, rules: str) -> str:
     """Add ignore rules to a block, after the template's own ignore rules when it has any."""
     lines = block.splitlines(keepends=True)
-    try:
-        start = next(index for index, line in enumerate(lines) if line == "    ignore:\n")
-    except StopIteration:
+    extent = _ignore_extent(lines)
+    if extent is None:
         return block + "    ignore:\n" + rules
 
-    end = start + 1
-    while end < len(lines) and (lines[end].startswith("      ") or not lines[end].strip()):
+    end = extent[1]
+    while end < len(lines) and not lines[end].strip():
         end += 1
 
     return "".join(lines[:end]) + rules + "".join(lines[end:])
@@ -117,14 +212,20 @@ def render(policy: dict, template: str) -> str:
     blocks = entries(template)
     for ecosystem, block in blocks:
         if ecosystem in ("dotnet-sdk", "nuget"):
-            names = _template_ignores(block)
-            if ecosystem == "dotnet-sdk" and names:
+            rules = _template_ignores(block)
+            if ecosystem == "dotnet-sdk" and rules:
                 raise DependabotError("The dotnet-sdk template entry must not set ignore rules; the generator does.")
 
-            clashing = [name for name in names if any(name.lower() == pattern.lower() for pattern in patterns)]
+            # WHY: A repository may keep a framework package on a reviewed patch range and admit its patches
+            # through its own tests (MySql's EF Core range), so the template may ignore minor and patch updates.
+            # Major updates and version ranges stay with the generator, which derives them from the line.
+            clashing = [name for name, body in rules
+                        if any(_overlap(name, pattern) for pattern in patterns)
+                        and not _only_minor_and_patch(body)]
             if clashing:
-                raise DependabotError(f"Template ignore rules for framework packages belong to the generator: "
-                                      f"{', '.join(clashing)}.")
+                raise DependabotError("A template ignore rule that can match a framework package may only list "
+                                      "the update types semver-minor and semver-patch as a block list; the major "
+                                      f"ceiling belongs to the generator: {', '.join(clashing)}.")
 
     lines = policies.lines_for(validated, "maintenance")
     if not lines:
