@@ -349,7 +349,7 @@ def read_trx(path: Path) -> list[dict]:
 
 
 def check_tests(trx_files: list[Path], projects: dict[str, str], skip_projects: set[str]) -> list[dict]:
-    """Require complete, passing and duplicate-free results for every test project."""
+    """Require complete and passing results for every test project, and no result file twice."""
     if not trx_files:
         raise QualificationError("No TRX test results were provided.")
 
@@ -357,20 +357,22 @@ def check_tests(trx_files: list[Path], projects: dict[str, str], skip_projects: 
     seen = {}
     for path in sorted(trx_files):
         digest = hashlib.sha256(path.read_bytes()).hexdigest()
+        # WHY: A result counted twice is recognized by the file, not by a test ID. Measured on real files: under
+        # VSTest the ID of a test follows from its name, so the same test has the same ID in the run of every
+        # database engine, and a theory whose rows are not enumerated at discovery has one ID for all its results;
+        # under the Microsoft Testing Platform the xUnit report assigns new IDs in every run. An ID therefore
+        # tells nothing about two runs, and one run cannot produce two files with the same bytes, because every
+        # result carries its own execution ID and times.
+        if digest in seen:
+            raise QualificationError(f"{seen[digest]} and {path.parent.name}/{path.name} are the same result file.")
+
+        seen[digest] = f"{path.parent.name}/{path.name}"
         touched = set()
         for result in read_trx(path):
             assembly = result["assembly"]
             if assembly not in summary:
                 raise QualificationError(f"{path.name} contains results of {assembly}, which is not a test project.")
 
-            # WHY: Test runs may be split by filters only into disjoint sets; the same test twice means a split
-            # overlaps or a result was counted twice.
-            key = (assembly, result["testId"])
-            if key in seen:
-                raise QualificationError(f"Test {result['testId']} of {assembly} appears in {seen[key]} and "
-                                         f"{path.name}.")
-
-            seen[key] = path.name
             touched.add(assembly)
             outcome = result["outcome"]
             if outcome == "Passed":
