@@ -316,9 +316,10 @@ class VerifySiteTests(StageTestCase):
 
 class ReleaseApi:
     def __init__(self, releases, settings=None):
-        self.releases, self.settings, self.assets = releases, settings, {}
+        self.releases, self.settings, self.assets, self.routes = releases, settings, {}, []
 
     def request(self, route, *arguments, **options):
+        self.routes.append(route)
         if "/contents/" in route:
             if self.settings is None:
                 raise GitHubError("GitHub request returned an unsuccessful HTTP status.", code="github_http_error",
@@ -359,6 +360,76 @@ class Owner:
                      "packageValidation": [{"package": f"P{index}", "configuration": name}
                                            for index, name in enumerate(self.configurations)]}
         return [{"runId": 7, "attempt": 1, "predicate": predicate, "subjects": {}}]
+
+
+class RepositorySettingsTests(unittest.TestCase):
+    def test_settings_come_from_the_default_branch(self):
+        # Arrange
+        api = ReleaseApi([], ENABLED)
+
+        # Act
+        settings = command.repository_settings(api, "doka-labs/Example")
+
+        # Assert
+        self.assertEqual((ENABLED, ["repos/doka-labs/Example/contents/.github/quality-dashboard.json"]),
+                         (settings, api.routes))
+
+    def test_repository_without_the_file_has_no_dashboard(self):
+        # Arrange
+        api = ReleaseApi([])
+
+        # Act
+        settings = command.repository_settings(api, "doka-labs/Example")
+
+        # Assert
+        self.assertEqual({"schemaVersion": 1, "enabled": False, "includePrereleases": False,
+                          "publishSourceText": False}, settings)
+
+    def test_another_request_failure_is_not_read_as_a_missing_file(self):
+        # Arrange
+        class Failing:
+            def request(self, route, *arguments, **options):
+                raise GitHubError("GitHub request returned an unsuccessful HTTP status.", code="github_http_error",
+                                  http_status=500)
+
+        # Act
+        with self.assertRaises(GitHubError) as raised:
+            command.repository_settings(Failing(), "doka-labs/Example")
+
+        # Assert
+        self.assertEqual(500, raised.exception.http_status)
+
+    def test_response_without_content_fails(self):
+        # Arrange
+        class Directory:
+            def request(self, route, *arguments, **options):
+                return [{"name": "quality-dashboard.json"}]
+
+        # Act
+        with self.assertRaises(command.config.ConfigError) as raised:
+            command.repository_settings(Directory(), "doka-labs/Example")
+
+        # Assert
+        self.assertEqual("Cannot read quality-dashboard.json from the default branch.", str(raised.exception))
+
+    def test_build_takes_the_settings_from_the_default_branch_and_not_from_the_checkout(self):
+        # Arrange
+        from unittest import mock
+
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        root = Path(directory.name)
+        (root / ".github").mkdir()
+        (root / ".github" / "quality-dashboard.json").write_text(json.dumps(ENABLED), encoding="utf-8")
+        api = ReleaseApi([])
+
+        # Act
+        with mock.patch.object(command, "GitHub", return_value=api), mock.patch.dict("os.environ", {}, clear=True):
+            code = command.main(["build", "--repository", "doka-labs/Example", "--root", str(root),
+                                 "--stage", str(root / ".docfx"), "--tag", "v1.0.0"])
+
+        # Assert
+        self.assertEqual((0, False), (code, (root / ".docfx").exists()))
 
 
 class PlanTests(unittest.TestCase):
@@ -409,6 +480,17 @@ class PlanTests(unittest.TestCase):
         # Assert
         self.assertEqual("v2.0.0 packed its packages in several configurations: Release, Shipping.",
                          str(raised.exception))
+
+    def test_owner_released_before_the_dashboard_was_enabled_is_built_again(self):
+        # Arrange
+        api = ReleaseApi([release("v1.0.1"), release("v2.0.0", 2)], ENABLED)
+
+        # Act
+        self.plan(api, "v1.0.1")
+
+        # Assert
+        self.assertEqual(["repos/doka-labs/Example/contents/.github/quality-dashboard.json"],
+                         [route for route in api.routes if "/contents/" in route])
 
     def test_maintenance_release_builds_only_itself_when_the_owner_has_no_dashboard(self):
         # Arrange

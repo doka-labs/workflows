@@ -79,6 +79,27 @@ def recorded_configuration(api, repository: str, tag: str, *, verify=attestation
     return recorded.pop() if recorded else None
 
 
+def repository_settings(api, repository: str) -> dict:
+    """Return the dashboard settings on the default branch; a repository without the file has no dashboard."""
+    # WHY: The file holds presentation only; the evidence of each release is attested with that release. Read from
+    # the default branch, the current settings also hold for the site of a release whose commit predates the file,
+    # so a repository can enable its dashboard without publishing a release for it. Without "ref" the contents API
+    # reads "the repository's default branch".
+    # https://docs.github.com/en/rest/repos/contents#get-repository-content
+    try:
+        response = api.request(f"repos/{repository}/contents/{config.CONFIG_PATH}")
+    except GitHubError as error:
+        if error.code != "github_http_error" or error.http_status != 404:
+            raise
+
+        return dict(config.DISABLED)
+
+    if not isinstance(response, dict) or not isinstance(response.get("content"), str):
+        raise config.ConfigError("Cannot read quality-dashboard.json from the default branch.")
+
+    return config.parse(base64.b64decode(response["content"]))
+
+
 def plan(api, repository: str, tag: str, configuration: str, *, verify=attestation.verify,
          download=publication.asset_bytes) -> list[dict]:
     """Return the builds of a release run: the released tag and, for a dashboard, the tag that owns the site."""
@@ -102,18 +123,8 @@ def plan(api, repository: str, tag: str, configuration: str, *, verify=attestati
         return builds
 
     # WHY: The site of another release is built again only for a dashboard, whose history changes with every
-    # release; without one the published site already is what that release built. The settings are read at the
-    # owner's tag, because that is the checkout its site is built from.
-    try:
-        response = api.request(f"repos/{repository}/contents/{config.CONFIG_PATH}?ref={owner}")
-        enabled = config.parse(base64.b64decode(response["content"]))["enabled"]
-    except GitHubError as error:
-        if error.code != "github_http_error" or error.http_status != 404:
-            raise
-
-        enabled = False
-
-    if enabled:
+    # release; without one the published site already is what that release built.
+    if repository_settings(api, repository)["enabled"]:
         recorded = recorded_configuration(api, repository, owner, verify=verify, download=download)
         builds.append({"tag": owner, "configuration": recorded or configuration, "role": "owner"})
 
@@ -197,13 +208,13 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     try:
         if args.command == "build":
-            settings = config.load(args.root.resolve())
+            api = GitHub()
+            settings = repository_settings(api, args.repository)
             if not settings["enabled"]:
                 _output("enabled", "false")
                 print("The repository enables no quality dashboard; the site is built without one.")
                 return 0
 
-            api = GitHub()
             _output("fingerprint", fingerprint(api, args.repository))
             entries = catalog.build(api, args.repository)
             if settings["publishSourceText"]:

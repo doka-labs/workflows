@@ -952,7 +952,7 @@ jobs:
 
 ### `api-reference.yml`
 
-Runs after the publication and builds a DocFX 2.81.0 site from the released
+Runs after the publication and builds a DocFX 2.82.0 site from the released
 tag: the API reference of every package in `release.packages` of the release
 policy and every Markdown file under `docs/`. The project of a package is the
 packable project under `src/` whose MSBuild-evaluated `PackageId` is the package
@@ -983,6 +983,14 @@ history; `publishSourceText` publishes the text of the measured source files
 of each release, read from that release's commit, and belongs only in a
 public repository. The file holds presentation only: thresholds live in
 `.github/coverage-policy.json`.
+
+The site build reads the file from the default branch, not from the released
+tag. A repository can therefore enable the dashboard after a release: merge
+the file, then build the site of the highest stable release again with a
+workflow of its own that calls `api-reference.yml` for that tag, as
+`examples/api-reference.yml` does. The evidence of that release must already
+be among its assets; the release qualification requires it only while the
+checkout it qualifies enables the dashboard.
 
 The evidence travels with the release:
 
