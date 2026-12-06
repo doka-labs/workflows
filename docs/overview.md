@@ -119,7 +119,10 @@ copy on `main` and checks the toolchain and `dependabot.yml` against the
 checkout's own copy, so a pull request can change the policy. The pull request
 attestation takes its gates from `main` as well. Both read and validate only
 `lines` and `qualification` there, so a pull request that brings the policy
-to a new schema passes its own checks while `main` still has the old one. The
+to a new schema passes its own checks while `main` still has the old one.
+While `main` has no policy at all, a pull request into `main` is checked and
+attested with the policy of its checkout, so the pull request that adds the
+first policy of a repository can be released. The
 pull request package check uses the checkout's copy; the candidate repeats it
 against `main`.
 
