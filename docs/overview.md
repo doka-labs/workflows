@@ -5,9 +5,10 @@ checks, what it may write, and what happens when a step fails. Every name
 below is a workflow file, job, step, input, artifact or function of this
 repository; the diagrams follow the code, not a plan.
 
-The [README](../README.md) is the authoritative description of each
-workflow: its inputs, defaults, permissions and behavior. This overview shows
-how the workflows work together; where the two differ, the README applies.
+The pages under [workflows/](README.md#reference) are the authoritative
+description of each workflow: its inputs, defaults, permissions and behavior.
+This overview shows how the workflows work together; where the two differ,
+those pages apply.
 Product repositories call the workflows from their own workflow files, so the
 caller's workflow and job names in the diagrams are examples.
 

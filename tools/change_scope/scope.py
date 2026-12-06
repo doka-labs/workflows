@@ -523,8 +523,9 @@ def classify(root: Path, base: str, head: str) -> dict:
     # WHY: The policy is the repository's declaration that nothing reads these paths. It is overruled only by what
     # the tracked files state: a protected file type, a project directory, or a path a project includes or packs.
     # Whether a test or script opens a declared document by name is not searched for: words in source text do not
-    # say what a program reads, and a repository's tests check its packages, not its documents. A run on a push to
-    # main is always full, so a test that reads a document after all fails there.
+    # say what a program reads, and a repository's tests check its packages, not its documents. Every other event
+    # than a pull request is full, and every release run runs every gate again, so a test that reads a document
+    # after all fails in the next scheduled, push or release run.
     others = sorted(path for path in paths if not is_documentation(path, patterns, inputs))
     scope = "docs" if patterns and paths and not others else "full"
     return {"scope": scope, "paths": len(paths), "nonDocumentation": others[:20]}
