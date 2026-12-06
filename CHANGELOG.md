@@ -13,6 +13,8 @@ entries stay under Unreleased.
 
 ## [Unreleased]
 
+## [0.8.1] - 2026-12-06
+
 ### Added
 
 - The README describes how an existing repository adopts the workflows: the
