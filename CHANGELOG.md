@@ -13,6 +13,25 @@ entries stay under Unreleased.
 
 ## [Unreleased]
 
+## [0.8.2] - 2026-12-06
+
+### Changed
+
+- `change-scope` no longer searches source text for the names of declared
+  documents. The search guessed from words whether a test or script reads a
+  document, so a test folder `Performance` made every file below
+  `docs/performance/` a full change. The policy is now overruled only by
+  protected file types, project directories and the paths a project includes
+  or packs; a repository's tests must not read a declared path. The result
+  of `classify` has no `references` field anymore.
+
+### Fixed
+
+- `change-scope` treats the decision index `index.json` that
+  `madr-check index write` generates below a declared path as documentation.
+  Before, a change that updated a decision record and its index was a full
+  change.
+
 ## [0.8.1] - 2026-12-06
 
 ### Added

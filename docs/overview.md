@@ -185,7 +185,7 @@ version must have the major of its line.
 flowchart LR
   accTitle: Pull request
   accDescr: A pull request computes its change scope, runs the required checks and attests the tested merge tree.
-  pr(["pull_request"]) --> scope["change-scope<br/>git diff from base to merge commit;<br/>docs only for declared paths that no build input<br/>and no tracked non-documentation file names"]
+  pr(["pull_request"]) --> scope["change-scope<br/>git diff from base to merge commit;<br/>docs only for declared paths that are no build input<br/>and no protected file type"]
   pr --> lint["workflow-lint"]
   pr --> assign["pr-assign<br/>author as assignee,<br/>not for bots or forks"]
   pr --> check["release-policy-check<br/>PR base is a line of the policy on main,<br/>checkout's policy valid, toolchain fits the base line,<br/>dependabot.yml equals rendered"]
