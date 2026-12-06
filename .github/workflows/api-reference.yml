@@ -115,7 +115,7 @@ jobs:
 
     steps:
       # WHY: The pinned DocFX archive contains a Linux x64 executable.
-      # https://github.com/dotnet/docfx/releases/tag/v2.81.0
+      # https://github.com/dotnet/docfx/releases/tag/v2.82.0
       - name: Require a Linux x64 runner
         if: runner.os != 'Linux' || runner.arch != 'X64'
         run: |
@@ -148,17 +148,17 @@ jobs:
         with:
           global-json-file: repository/global.json
 
-      # WHY: DocFX 2.81.0 is the newest release; the Linux archive carries its own .NET runtime, and the digest is
+      # WHY: DocFX 2.82.0 is the newest release; the Linux archive carries its own .NET runtime, and the digest is
       # the one GitHub reports for the release asset. The project publishes no attestation for it.
-      # https://github.com/dotnet/docfx/releases/tag/v2.81.0
-      - name: Install DocFX 2.81.0
+      # https://github.com/dotnet/docfx/releases/tag/v2.82.0
+      - name: Install DocFX 2.82.0
         env:
-          SHA256: 6d20feb116665518e85794db00935f39cacf9d812134cd0d0e4134218f7c5510
+          SHA256: 57658c960844cce8839424aee5d0532ea64762ce7d4883a9b16f1f71ccdfaa00
         run: |
           mkdir -p "$RUNNER_TEMP/docfx"
           curl --fail --silent --show-error --location --retry 3 --proto '=https' --tlsv1.2 \
             --output "$RUNNER_TEMP/docfx.zip" \
-            https://github.com/dotnet/docfx/releases/download/v2.81.0/docfx-linux-x64-v2.81.0.zip
+            https://github.com/dotnet/docfx/releases/download/v2.82.0/docfx-linux-x64-v2.82.0.zip
           echo "$SHA256  $RUNNER_TEMP/docfx.zip" | sha256sum --check --strict
           unzip -q "$RUNNER_TEMP/docfx.zip" -d "$RUNNER_TEMP/docfx"
 

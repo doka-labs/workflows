@@ -13,6 +13,28 @@ entries stay under Unreleased.
 
 ## [Unreleased]
 
+## [0.8.3] - 2026-12-06
+
+### Changed
+
+- `api-reference.yml` reads `.github/quality-dashboard.json` from the default
+  branch and no longer from the released tag. Before, a repository that
+  enabled the dashboard after a release got its Quality section and badges
+  only with the next release, although the evidence of the published release
+  was among its assets.
+- `api-reference.yml` builds the site with DocFX 2.82.0 instead of 2.81.0.
+- The description of the workflows moved from the README to `docs/`: one page
+  each for the workflows of pull requests, releases, release lines and
+  repository checks, two guides, the tools, and `docs/README.md` as the index.
+  The text is unchanged.
+
+### Added
+
+- `examples/api-reference.yml` is a workflow a repository starts by hand to
+  build the site of a released tag again.
+- `.github/CODEOWNERS` requests a review from the maintainers' team for every
+  pull request.
+
 ## [0.8.2] - 2026-12-06
 
 ### Changed

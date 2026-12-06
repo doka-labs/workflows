@@ -1,0 +1,25 @@
+# Tools and self check
+
+## Tools
+
+Workflows that need more than a few lines of logic check out `tools/` from the
+exact commit of the workflow itself (`job.workflow_repository` at
+`job.workflow_sha`), so a caller's pin covers the code that runs. The tools use
+the Python standard library only. Their tests run with:
+
+```sh
+python3 -m unittest discover -s tools -p 'test_*.py' -t .
+```
+
+## Self check
+
+`self-check.yml` runs on every pull request and push to `main`: actionlint
+1.7.12 (downloaded from its release and checked against the published
+checksum) and the tool tests on `ubuntu-26.04`. The tests include
+`tools/repository_checks/`: every `actions/upload-artifact` step in this
+repository must name individual text evidence files (`.json`, `.log`, `.trx`,
+`.txt`, `.sql`, `.md`, `.xml`, `.csv`, `.sarif`), with no directories,
+patterns or exclusions, and must not disable compression. Uploading whole tool
+output directories carried the NuGet HTTP cache into audit evidence and, in
+one repository, about 53 GB of uncompressed EF migration bundles into CI
+evidence within 14 days.

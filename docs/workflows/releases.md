@@ -1,0 +1,404 @@
+# Releases
+
+Before a release, the maintainer checks the release line on their own machine
+with `eng/pre-tag-check.sh VERSION` in the product repository, a copy of
+`examples/pre-tag-check.sh`. The script reads the one `doka-labs/workflows`
+commit that the line's `release-candidate.yml` pins, fetches exactly that
+commit into a temporary directory and runs `python3 -m tools.release_publication
+pre-tag` there, so each line checks with its own version and no checkout of
+this repository is needed. It needs `git`, a signed-in `gh` and `python3`,
+writes nothing, and reports one line `OK` or `FAIL` with a remedy per check:
+the changelog section, the origin repository, immutable releases, a clean
+checkout on the current head of the line, the tag and the version unused, no
+other version tag on the commit, the pull request qualification of the
+commit's tree, and the signing setup (`gpg.format` ssh, `user.signingkey`, the
+key in `.github/allowed_signers` of the current head of `main` and in
+`gpg.ssh.allowedSignersFile` for `git tag -v`). A check whose input failed
+says what it waits for.
+
+The release itself is one `release-candidate.yml` per product repository,
+started by `workflow_dispatch` on a release line with the version. It calls
+these workflows, with the repository's own build, test and package jobs
+between them:
+
+1. `release-preflight.yml`: the run is on the current head of a line that may
+   qualify or publish the version, and `CHANGELOG.md` has a dated section for
+   it (`## [X.Y.Z] - YYYY-MM-DD`, the only accepted form). If a draft release
+   with a candidate exists for the version, the run resumes with publication
+   without repeating tests, but only when the draft passes the publish job's own
+   verification: every asset uploaded unchanged, the provenance and exactly the
+   staged SBOMs attested, and the release qualification. Otherwise it stops
+   and names what is missing.
+2. The repository's jobs build, test and pack. They upload the TRX results and
+   one artifact with every `.nupkg` and its `.snupkg`; the candidate generates
+   the SBOMs itself.
+3. `release-qualification.yml`: the line and version fit the release policy,
+   the commit's tree carries a pull request qualification, the candidate's
+   own gate jobs succeeded and the TRX results of every test project are
+   complete. Every release package must come from a project that sets
+   `EnablePackageValidation` in the pack configuration (`pack-configuration`,
+   default `Release`). The job builds those projects, installs
+   `Microsoft.DotNet.ApiCompat.Tool` of the checkout's SDK version from its
+   signature-verified nuget.org archive and validates the exact archives of
+   the `packages-artifact` (default `packages`) with the settings the SDK's
+   pack would use: suppression files, `NoWarn`, strict modes, rules, the
+   references of each target framework unless
+   `RunPackageValidationWithoutReferences` is set, and the baseline of
+   `PackageValidationBaselineVersion`, downloaded and verified from
+   nuget.org. A `PackageValidationBaselinePath` fails the qualification,
+   because a local file cannot be proven. The qualification records each validated archive with its
+   SHA-256; a new candidate must match them, and candidates qualified before
+   0.6.0 stay publishable.
+4. `release-candidate.yml`: checks package identity, source binding and the
+   metadata and payload of `package-check.yml`, restores each package in an isolated consumer from the candidate bytes and
+   requires the restored archives to be byte-identical, generates one SPDX 2.2
+   SBOM per package from that consumer with `sbom-tool` 4.1.5 and validates it,
+   verifies each Portable PDB against its assembly (`tools/NuGetSymbols`),
+   attests build provenance and the SBOMs, and hands the candidate's text files
+   to the stage and SBOM jobs as an artifact of its attempt. The stage job
+   rebuilds the candidate from them and the packages artifact, every file with
+   its attested digest, and stores it as a draft release; after `gh release create` it waits up to 30
+   times 10 seconds until GitHub lists the new draft, and it never deletes or
+   replaces an uploaded asset, so a re-run of a failed stage job uploads the
+   same bytes. It requires an exact pin `[<version>]` wherever a package depends
+   on another package of the candidate whose assemblies grant it their
+   internals (`InternalsVisibleTo`).
+5. The `Tag check` job of `release-candidate.yml`, after the stage and SBOM jobs, checks
+   in the same run, and so with the `doka-labs/workflows` version the release
+   line pins: the changelog section, the tag and the version still unused, no
+   other version tag on the commit, the draft holding this run's candidate and
+   passing the publish job's verification (both draft checks are repeated
+   every 10 seconds for up to a minute while they fail), and a key in
+   `.github/allowed_signers` of the current head of `main`. The draft exists
+   only in this run, and the other checks are repeated because the line or
+   nuget.org can change after the local check. Its summary lists one line `OK` or `FAIL` per check.
+   When all pass and the publish job waits for approval, the maintainer
+   creates the SSH-signed annotated tag `v<version>` on the candidate commit in
+   their checkout of the line, verifies it with `git tag -v` and pushes only
+   that tag. Until the push the tag is local and can be deleted; a pushed tag
+   blocks a new candidate for its version, so a broken candidate is deleted
+   before tagging, not after.
+6. The `publish` job of the repository's release workflow runs in the
+   publisher environment and calls the composite action
+   `.github/actions/release-publish` of this repository. After approval it
+   rechecks the assets against their attestations, the policy on `main`, the
+   reviewers and branch grants of `release.environment`, that the run comes
+   from `release.workflowPath`, and the signed tag against
+   `.github/allowed_signers` of the current head of `main`, so a key removed
+   there stops counting at once, also for older tags; it then attests the
+   admission.
+   The tools request no OIDC token of their own; nuget.org compares the token
+   of `NuGet/login` with the Trusted Publishing policy. Before
+   pushing, it checks the existing Latest release and verifies the current
+   draft assets. It requests a NuGet key and pushes only when nuget.org does
+   not hold a package yet or the symbol server does not serve a package's
+   Portable PDBs yet (a 404; an unclear answer stops the run before the key is
+   requested), and checks again before every single push; a run that
+   resumes at a published release writes nothing to nuget.org. It reads every
+   package back signed and every Portable PDB from the symbol server,
+   restores every package from nuget.org only in an isolated consumer,
+   compares the current draft with the candidate
+   once more, then publishes the immutable release and requires its whole asset
+   inventory to equal the candidate.
+   If the readback is still pending after one hour, the job ends without
+   failure and re-running it continues.
+
+The publish job is an action called from the product repository's own job, not
+a reusable workflow, because nuget.org Trusted Publishing compares the token's
+`job_workflow_ref` with the policy's workflow file in the product repository; a
+job of a reusable workflow from `doka-labs/workflows` names this repository
+there and is refused. An action keeps the calling job's token. The calling job
+sets `environment`, the permissions `contents: write`, `actions: read`,
+`id-token: write` and `attestations: write`, one queue per repository, and the
+timeout, as in the example below. The release admission is therefore signed by
+the product repository's release workflow. Configure the Trusted Publishing
+policy on nuget.org with the repository owner, the repository, the workflow
+file `release-candidate.yml` (the file name of `release.workflowPath`) and the
+environment `nuget`, and store the nuget.org profile name as the environment
+secret `NUGET_USER`.
+
+Run the candidate workflow on GitHub-hosted Linux x64 for the pinned SBOM
+tool and verifiable attestations. Release qualification and PR attestation
+require GitHub-hosted Linux, and publication requires a GitHub-hosted runner.
+
+The job token cannot read whether immutable releases are enabled: the setting
+needs the Administration permission, which a `GITHUB_TOKEN` never has. Enforce
+it for the product repository in the organization settings; `pre-tag` reads it
+with the maintainer's credentials, and the publish job fails when the
+published release is not immutable.
+
+```yaml
+name: Release Candidate
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        type: string
+        required: true
+      qualification-only:
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  preflight:
+    permissions:
+      contents: write
+      attestations: read
+    uses: doka-labs/workflows/.github/workflows/release-preflight.yml@<commit-sha> # v<version>
+    with:
+      version: ${{ inputs.version }}
+      qualification-only: ${{ inputs.qualification-only }}
+
+  build:
+    needs: preflight
+    if: needs.preflight.outputs.resume == 'false'
+    runs-on: ubuntu-26.04
+    steps:
+      - run: echo "Build, test, pack; upload test-results-*, coverage-* and the packages artifact."
+
+  # WHY: Only for a repository with .github/quality-dashboard.json: the candidate's own coverage measurement,
+  # whose evidence the qualification binds. Name the job as a candidate-produced gate in the release policy.
+  coverage:
+    needs: [preflight, build]
+    if: needs.preflight.outputs.resume == 'false'
+    permissions:
+      contents: read
+      actions: read
+    uses: doka-labs/workflows/.github/workflows/coverage-gate.yml@<commit-sha> # v<version>
+    with:
+      reports-pattern: coverage-*
+      release-version: ${{ inputs.version }}
+
+  qualification:
+    needs: [preflight, build, coverage]
+    if: needs.preflight.outputs.resume == 'false'
+    permissions:
+      contents: read
+      actions: read
+      id-token: write
+      attestations: write
+    uses: doka-labs/workflows/.github/workflows/release-qualification.yml@<commit-sha> # v<version>
+    with:
+      version: ${{ inputs.version }}
+      qualification-only: ${{ inputs.qualification-only }}
+      test-results-pattern: test-results-*
+      coverage-evidence-artifact: ${{ needs.coverage.outputs.evidence-artifact }}
+
+  candidate:
+    needs: [preflight, qualification]
+    if: needs.preflight.outputs.resume == 'false' && !inputs.qualification-only
+    permissions:
+      contents: write
+      actions: read
+      id-token: write
+      attestations: write
+    uses: doka-labs/workflows/.github/workflows/release-candidate.yml@<commit-sha> # v<version>
+    with:
+      version: ${{ inputs.version }}
+      packages-artifact: packages
+      evidence-artifact: ${{ needs.qualification.outputs.evidence-artifact }}
+
+  publish:
+    needs: [preflight, candidate]
+    if: ${{ !cancelled() && !inputs.qualification-only && (needs.candidate.result == 'success' || needs.preflight.outputs.resume == 'true') }}
+    # WHY: contents write lists the draft and publishes the release; id-token signs the admission and obtains the
+    # NuGet credential through Trusted Publishing; attestations write stores the admission. actions read is the
+    # repository permission of "GET /repos/{owner}/{repo}/environments/{environment_name}" and of its deployment
+    # branch policies, which the environment check reads.
+    # https://learn.microsoft.com/nuget/nuget-org/trusted-publishing
+    # https://docs.github.com/en/rest/authentication/permissions-required-for-github-apps
+    permissions:
+      contents: write
+      actions: read
+      id-token: write
+      attestations: write
+    # WHY: The environment is release.environment of the policy and of the nuget.org policy; its reviewers approve
+    # the publication, and the action requires it in the job's environment claim.
+    environment: nuget
+    # WHY: Publications of one repository run one after another and are never cancelled midway; queue: max keeps
+    # up to 100 waiting. https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#jobsjob_idconcurrency
+    concurrency:
+      group: ${{ github.repository }}-publication
+      cancel-in-progress: false
+      queue: max
+    # WHY: The newest generally available GitHub-hosted Ubuntu image.
+    # https://github.com/actions/runner-images/issues/14747
+    runs-on: ubuntu-26.04
+    # WHY: Successful publish jobs took up to 60.1 minutes (NestedSet) and 46.6 minutes (MySql) in 31 runs; the NuGet
+    # readback alone may wait one hour. 180 minutes is NestedSet's limit.
+    timeout-minutes: 180
+    steps:
+      - uses: doka-labs/workflows/.github/actions/release-publish@<commit-sha> # v<version>
+        with:
+          tag: ${{ needs.preflight.outputs.tag }}
+          nuget-user: ${{ secrets.NUGET_USER }}
+
+  # WHY: A resumed run skips candidate, and a skip passes to every job that needs it unless the job has its own
+  # condition. https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#jobsjob_idneeds
+  api-reference:
+    needs: [preflight, publish]
+    if: ${{ !cancelled() && needs.publish.result == 'success' }}
+    permissions:
+      contents: read
+      attestations: read
+      pages: write
+      id-token: write
+    uses: doka-labs/workflows/.github/workflows/api-reference.yml@<commit-sha> # v<version>
+    with:
+      tag: ${{ needs.preflight.outputs.tag }}
+```
+
+## `api-reference.yml`
+
+Runs after the publication and builds a DocFX 2.82.0 site from the released
+tag: the API reference of every package in `release.packages` of the release
+policy and every Markdown file under `docs/`. The project of a package is the
+packable project under `src/` whose MSBuild-evaluated `PackageId` is the package
+ID. Selection, restore and DocFX use the tag's version and the
+`pack-configuration` that built the packages, `Release` by default.
+The tool writes the site sources into `.docfx/` of the checkout: `docfx.json`,
+`toc.yml`, `README.md` as `index.md`, and a copy of `docs/`; a repository that
+has `.docfx/` fails, and nothing else of the checkout changes. DocFX builds
+with warnings as errors, so a missing XML comment or a broken link fails the
+run.
+
+### Quality dashboard
+
+A repository with `.github/quality-dashboard.json` gets a `Quality` section
+in the same site:
+
+```json
+{
+  "schemaVersion": 1,
+  "enabled": true,
+  "includePrereleases": true,
+  "publishSourceText": false
+}
+```
+
+Every field is required. `includePrereleases` adds pre-releases to the
+history; `publishSourceText` publishes the text of the measured source files
+of each release, read from that release's commit, and belongs only in a
+public repository. The file holds presentation only: thresholds live in
+`.github/coverage-policy.json`.
+
+The site build reads the file from the default branch, not from the released
+tag. A repository can therefore enable the dashboard after a release: merge
+the file, then build the site of the highest stable release again with a
+workflow of its own that calls `api-reference.yml` for that tag, as
+`examples/api-reference.yml` does. The evidence of that release must already
+be among its assets; the release qualification requires it only while the
+checkout it qualifies enables the dashboard.
+
+The evidence travels with the release:
+
+1. `coverage-gate.yml` in the release run measures the candidate and uploads
+   `coverage-evidence.json`.
+2. `release-qualification.yml` checks that the evidence is this candidate's
+   (repository, commit, tree, version, run, tool commit, passed gate, policy
+   of the checkout), compares the totals with the nearest lower release of
+   the same line that has evidence and fails when the drop exceeds
+   `regression` of the coverage policy, writes `quality-evidence.json` (test
+   and gate results, the comparison) and attests both files by digest.
+   Totals are compared only for the same assemblies; otherwise the common
+   assemblies are shown and nothing is enforced.
+3. `release-candidate.yml` lists both files in `candidate.json` and stages
+   them as release assets; publication accepts them only with the attested
+   digests.
+
+The site is built from the release assets alone. For each release the
+workflow verifies the provenance attestation of `candidate.json` and the
+digest of each evidence file against it; a release that names evidence it
+cannot verify fails the build and the published site is kept. A release
+without evidence, such as every release before the dashboard was enabled, is
+shown as a gap; nothing is added to an immutable release.
+
+The pages show coverage per assembly and class with the floors of that
+release, a treemap and hotspots, the history with a comparison of any two
+releases, every measured line with a link to the file at the release's
+commit, test executions per project, the gates and the provenance of the
+numbers. Each page holds a table of the documentation release that needs no
+JavaScript. Charts use Apache ECharts 6.1.0, which the site serves itself;
+`tools/quality_dashboard/assets/vendor/echarts.lock.json` names its source and
+digests. To update it, replace the three files from the new npm package,
+update the lock file and run the tool tests.
+
+The release that owns the site is the highest stable one. When another
+release is published (a maintenance release, or a pre-release after a stable
+release) and the owner has a dashboard, the workflow also builds the owner's
+site again, so its history shows the new release. The owner's site is built
+in the configuration its attested qualification records for its packages;
+`pack-configuration` applies to the released tag, and to an owner qualified
+before 0.6.0. Each build decides from the current release list whether its
+tag is deployed. If a release is published
+between the build and the deployment, the deployment stops and the run fails;
+run the job again to build from the current releases. The caller grants
+`attestations: read` in addition to the Pages permissions.
+
+Badges for the documentation release:
+
+```markdown
+[![Line coverage](https://<owner>.github.io/<repository>/quality/badges/line-coverage.svg)](https://<owner>.github.io/<repository>/quality/coverage.html)
+[![Branch coverage](https://<owner>.github.io/<repository>/quality/badges/branch-coverage.svg)](https://<owner>.github.io/<repository>/quality/coverage.html)
+[![Quality gate](https://<owner>.github.io/<repository>/quality/badges/quality-gate.svg)](https://<owner>.github.io/<repository>/quality/gates.html)
+```
+
+A preview with synthetic releases needs no token: generate site sources with
+`python3 -m tools.quality_dashboard preview --stage <directory with docfx.json and toc.yml>`,
+build them with DocFX and serve `_site` with
+`python3 -m http.server --bind 127.0.0.1 --directory <stage>/_site`. Its
+numbers are invented and its repository is named `doka-labs/Fixture`.
+
+Documents keep relative links to any file of the repository, which the
+checkers read. In the copy, a link to a repository file the site does not
+hold (source, tests, samples, `LICENSE`) becomes a link to that file on GitHub
+at the released tag, `blob/<tag>/<path>` or `tree/<tag>/<path>` for a
+directory, as DocFX projects link source. A link to a document or image under
+`docs/` stays relative, a link to `README.md` points to `index.md`, and a link
+to a path the repository does not have stays as written, so DocFX reports it.
+Code blocks and code spans are not changed. A link that leaves the
+repository, an image outside `docs/`, and an embedded file (`[!code...]`,
+`[!INCLUDE...]`) fail.
+
+The navigation follows `docs/README.md`. Each document kind is a section
+`## Tutorials`, `## How-to guides`, `## Reference` or `## Explanation`, in any
+subset and in this order on the site; each section is a table whose header is
+`| Document | Purpose |` and whose rows are `| [Title](path.md) | purpose |`
+with a relative link that stays under `docs/`:
+
+```markdown
+## Tutorials
+
+| Document | Purpose |
+| --- | --- |
+| [Getting started](guides/getting-started.md) | First import and export |
+```
+
+A repository with decision records in `docs/decisions` links
+`decisions/README.md` exactly once, in the Explanation table. Before the
+build, `madr-check` 0.2.0, the same image as in `decision-records.yml`, writes
+`index.md` and `index.json` into the checkout with `index write --profile
+doka`; it fails when a record does not satisfy the profile. The site lists
+below that row first the index, then each record from `index.json` as
+`<id> <title>`, sorted by id, with `(superseded)`, `(rejected)` or
+`(deprecated)` appended to a record that is not binding or no longer
+recommended. The tool reads only `schema_version`, `id`,
+`title`, `status` and `path`, and fails on a `schema_version` other than 1.
+
+The site on GitHub Pages shows the highest published stable version, and
+before the first stable version the highest pre-release: a release replaces
+it only when no published release has a higher version, so a maintenance
+release of an older line keeps it. Nothing is deployed while the tag's release
+is not a published, immutable release, as after a publish job whose NuGet
+readback is still pending; re-running that job re-runs this workflow. The
+site is built for every release either way. The deploy job checks eligibility
+again while holding the shared Pages deployment lock, and the build checks out
+`refs/tags/<tag>`, never a branch of the same name. Use a Linux x64 runner for
+the pinned DocFX archive.
+Set the repository's Pages source to GitHub Actions before the first release.
+The `github-pages` environment deploys only from the branches it allows, so
+it allows every release line whose release can replace the site.
