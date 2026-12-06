@@ -574,32 +574,34 @@ jobs:
 and the tested merge commit. `.github/change-scope.json` is the repository's
 contract: the paths it lists are declared independent of every build, test and
 package. A change is `docs` only when every changed path is declared there and
-the checks below find no dependency; anything unknown, every other change and
-every other event is `full`. Static checks cannot prove that nothing reads a
-file, because a task or a test can open any path; they find the dependencies a
-repository writes down. Never documentation, whatever the policy lists:
+the checks below find no dependency; every other change and every other event
+is `full`. Tests check the packages, not the documents: a test or tool of the
+repository must not read a declared path, and the workflow does not search
+source text for one that does. Never documentation, whatever the policy lists:
 
 - `.github/**` (the policy itself included), `global.json`, source, MSBuild
   (`.csproj`, `.fsproj`, `.vbproj`, `.sqlproj`, `.props`, `.targets`, `.proj`,
   `.projitems`, `.shproj`), analyzer and signing configuration
   (`.editorconfig`, `.globalconfig`, `.ruleset`, `.snk`, `.rsp`, `.resx`),
-  JSON, YAML, Python and shell files, and tracked symbolic links;
+  JSON, YAML, Python and shell files, and tracked symbolic links; the one
+  JSON file that can be documentation is the decision index `index.json`
+  that `madr-check index write` generates below a declared path, in its
+  documented form with `schema_version` 1 and only tracked Markdown records
+  of its own directory; it stays protected below `.github/`;
 - everything below a project directory, because SDK projects include the files
   of their directory by default;
 - every path an MSBuild item, property or task parameter names, resolved from
   its own file and from every project, also through symbolic links and MSBuild
   escapes; a file name built from a property the repository sets matches its
-  values, or every file when a script or workflow sets it;
-- every declared path that a tracked non-documentation file names: its path,
-  its file name, or its stem or a directory as a quoted or separated path part
-  (`Path.Combine(root, "docs")`, `root / "docs"`, `<DocDir>docs</DocDir>`).
-  Markdown files and URLs are not searched.
+  values, or every file when a script or workflow sets it. Markdown and
+  declared documents set no property.
 
-A miss cannot publish anything untested: every release run runs every gate
-again, and a CI run on a push to `main`, as in the example below, is always
-`full`, so a broken build shows up right after the merge. In MySql, SafeMigrations
-and NestedSet today, contract tests and release tools read `docs/`, so only
-files such as `CODE_OF_CONDUCT.md` or `CONTRIBUTING.md` stay `docs`.
+A test that reads a document after all cannot publish anything untested:
+every release run runs every gate again, and a CI run on a push to `main`, as
+in the example below, is always `full`, so it fails right after the merge. In
+SafeMigrations and NestedSet today, contract tests and release tools read
+`docs/`; they declare only files such as `CODE_OF_CONDUCT.md` or
+`CONTRIBUTING.md` until those tests are gone.
 
 ```json
 {
@@ -612,8 +614,8 @@ A required check whose workflow is skipped by a path filter stays pending and
 blocks the pull request, so the CI workflow always starts; its heavy jobs are
 skipped for `docs` and `required-gate.yml` is the required check. The gate
 passes when every needed job succeeded, or was skipped for a `docs` change and
-is listed in `skippable`. A repository whose tests read documentation (MySql's
-link and ADR contract tests) keeps those jobs out of `skippable`.
+is listed in `skippable`. A job that checks the documents themselves, such as
+the decision records or the architecture document, stays out of `skippable`.
 
 ```yaml
 name: CI

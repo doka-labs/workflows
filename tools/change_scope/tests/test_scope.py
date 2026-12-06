@@ -449,11 +449,52 @@ class ReferenceTests(unittest.TestCase):
         # Assert
         self.assertEqual("full", result["scope"])
 
-    def test_property_stem_is_full(self):
+    def test_stem_after_a_property_nothing_sets_names_no_tracked_file(self):
         # Arrange
         files = {"build/Inputs.props": "<Project><PropertyGroup><DocStem>custom-name</DocStem></PropertyGroup>"
                                        '<ItemGroup><AdditionalFiles Include="$(RepositoryDocs)$(DocStem).md" />'
                                        "</ItemGroup></Project>", "notes/custom-name.md": "custom"}
+        self.repository.write(".github/change-scope.json", json.dumps(
+            {"schemaVersion": 1, "documentation": ["docs/**", "notes/**", "*.md", "**/*.md"]}))
+
+        # Act
+        result = self.change_after(files, "notes/custom-name.md")
+
+        # Assert
+        self.assertEqual("docs", result["scope"])
+
+    def test_prose_naming_a_property_does_not_set_it(self):
+        # Arrange
+        files = {"build/Inputs.props": '<Project><ItemGroup><AdditionalFiles Include="$(RepositoryDocs)notes.md" />'
+                                       "</ItemGroup></Project>",
+                 "docs/properties.md": "RepositoryDocs: a property discussed here, never set",
+                 "docs/properties.txt": "RepositoryDocs = the folder of the guides",
+                 "CONTRIBUTING.md": "Set RepositoryDocs=docs/ to move the guides."}
+
+        # Act
+        result = self.change_after(files)
+
+        # Assert
+        self.assertEqual(("docs", []), (result["scope"], result["nonDocumentation"]))
+
+    def test_protected_file_below_a_documentation_path_sets_a_property(self):
+        # Arrange
+        files = {"build/Inputs.props": '<Project><ItemGroup><AdditionalFiles Include="$(RepositoryDocs)notes.md" />'
+                                       "</ItemGroup></Project>",
+                 "docs/build.sh": 'dotnet build -p:RepositoryDocs="$PWD/docs/"'}
+
+        # Act
+        result = self.change_after(files)
+
+        # Assert
+        self.assertEqual(("full", ["docs/guide.md"]), (result["scope"], result["nonDocumentation"]))
+
+    def test_stem_after_a_property_a_script_sets_is_full(self):
+        # Arrange
+        files = {"build/Inputs.props": "<Project><PropertyGroup><DocStem>custom-name</DocStem></PropertyGroup>"
+                                       '<ItemGroup><AdditionalFiles Include="$(RepositoryDocs)$(DocStem).md" />'
+                                       "</ItemGroup></Project>", "notes/custom-name.md": "custom",
+                 "eng/build.sh": 'dotnet build -p:RepositoryDocs="$PWD/notes/"'}
         self.repository.write(".github/change-scope.json", json.dumps(
             {"schemaVersion": 1, "documentation": ["docs/**", "notes/**", "*.md", "**/*.md"]}))
 
@@ -532,29 +573,17 @@ class ReferenceTests(unittest.TestCase):
         # Assert
         self.assertEqual("full", result["scope"])
 
-    def test_test_opening_the_documentation_directory_is_full(self):
+    def test_source_text_naming_a_declared_document_does_not_overrule_the_policy(self):
         # Arrange
-        files = {"tests/Docs/ReadmeTests.cs": 'var text = File.ReadAllText(Path.Combine(root, "docs", "x.md"));'}
+        files = {"tests/Docs/ReadmeTests.cs": 'var text = File.ReadAllText(Path.Combine(root, "docs", "guide.md"));',
+                 "tests/Tests.csproj": '<Project><ItemGroup><Compile Update="Docs/Guide.*.cs" /></ItemGroup></Project>',
+                 "eng/check.sh": "grep -q Guide docs/guide.md"}
 
         # Act
         result = self.change_after(files)
 
         # Assert
-        self.assertEqual(("full", ["tests/Docs/ReadmeTests.cs"]),
-                         (result["scope"], result["references"]["docs/guide.md"]))
-
-    def test_links_urls_and_prose_do_not_reference(self):
-        # Arrange
-        files = {"samples/Notes.txt": "See https://example.invalid/blob/main/docs/guide.md for the docs guide.",
-                 "notes/index.md": "[Guide](../docs/guide.md)",
-                 "tools/build.cs": "// Generates the API docs for every project."}
-
-        # Act
-        result = self.change_after(files)
-
-        # Assert
-        self.assertEqual("docs", result["scope"])
-
+        self.assertEqual(("docs", []), (result["scope"], result["nonDocumentation"]))
 
 class ContractGapTests(unittest.TestCase):
     def setUp(self):
@@ -581,15 +610,15 @@ class ContractGapTests(unittest.TestCase):
         # Assert
         self.assertEqual("full", result["scope"])
 
-    def test_protected_file_under_a_documentation_path_references(self):
+    def test_protected_file_under_a_documentation_path_stays_protected(self):
         # Arrange
         files = {"docs/check.py": 'text = open(root / "docs" / "guide.md").read()'}
 
         # Act
-        result = self.change_after(files)
+        result = self.change_after(files, "docs/check.py")
 
         # Assert
-        self.assertEqual(("full", ["docs/check.py"]), (result["scope"], result["references"].get("docs/guide.md")))
+        self.assertEqual(("full", ["docs/check.py"]), (result["scope"], result["nonDocumentation"]))
 
     def test_project_directory_has_no_trailing_separator(self):
         # Arrange
@@ -656,6 +685,126 @@ class ContractGapTests(unittest.TestCase):
 
         # Assert
         self.assertEqual(("full", ["src/manual/guide.md"]), (result["scope"], result["nonDocumentation"]))
+
+
+class DecisionIndexTests(unittest.TestCase):
+    ENTRY = {"id": "D-001", "title": "First", "status": "accepted", "date": "2026-12-06", "path": "D-001-first.md",
+             "supersedes": [], "superseded_by": None, "amends": [], "amended_by": [], "depends_on": []}
+    INDEX = {"schema_version": 1, "decisions": [ENTRY]}
+
+    def setUp(self):
+        self.repository = Repository()
+        self.addCleanup(self.repository.close)
+        self.repository.write("docs/decisions/D-001-first.md", "# D-001")
+
+    def change_after(self, index, changed=("docs/decisions/D-001-first.md", "docs/decisions/index.json"),
+                     path="docs/decisions/index.json"):
+        self.repository.write(path, index if isinstance(index, str) else json.dumps(index))
+        self.repository.base = self.repository.commit()
+        for name in changed:
+            self.repository.write(name, (self.repository.root / name).read_text(encoding="utf-8") + "\n")
+
+        return self.repository.classify()
+
+    def test_record_and_its_generated_index_are_documentation(self):
+        # Act
+        result = self.change_after(self.INDEX)
+
+        # Assert
+        self.assertEqual(("docs", []), (result["scope"], result["nonDocumentation"]))
+
+    def test_record_listed_in_the_index_alone_is_documentation(self):
+        # Act
+        result = self.change_after(self.INDEX, changed=("docs/decisions/D-001-first.md",))
+
+        # Assert
+        self.assertEqual("docs", result["scope"])
+
+    def test_json_with_another_field_stays_protected(self):
+        # Act
+        result = self.change_after({**self.INDEX, "settings": {}})
+
+        # Assert
+        self.assertEqual(("full", ["docs/decisions/index.json"]), (result["scope"], result["nonDocumentation"]))
+
+    def test_index_naming_a_file_outside_its_directory_stays_protected(self):
+        # Arrange
+        index = {"schema_version": 1, "decisions": [{"id": "D-001", "path": "../../src/Core/Code.cs"}]}
+
+        # Act
+        result = self.change_after(index, changed=("docs/decisions/index.json",))
+
+        # Assert
+        self.assertEqual(("full", ["docs/decisions/index.json"]), (result["scope"], result["nonDocumentation"]))
+
+    def test_invalid_json_stays_protected(self):
+        # Act
+        result = self.change_after("{", changed=("docs/decisions/index.json",))
+
+        # Assert
+        self.assertEqual("full", result["scope"])
+
+    def test_json_of_another_name_stays_protected(self):
+        # Act
+        result = self.change_after(self.INDEX, changed=("docs/decisions/records.json",),
+                                   path="docs/decisions/records.json")
+
+        # Assert
+        self.assertEqual(("full", ["docs/decisions/records.json"]), (result["scope"], result["nonDocumentation"]))
+
+    def test_index_outside_the_documentation_paths_stays_protected(self):
+        # Act
+        result = self.change_after(self.INDEX, changed=("data/index.json",), path="data/index.json")
+
+        # Assert
+        self.assertEqual(("full", ["data/index.json"]), (result["scope"], result["nonDocumentation"]))
+
+    def test_index_below_a_protected_directory_stays_protected(self):
+        # Arrange
+        self.repository.write(".github/change-scope.json", json.dumps(
+            {"schemaVersion": 1, "documentation": ["**"]}))
+        self.repository.write(".github/D-001-first.md", "# D-001")
+
+        # Act
+        result = self.change_after(self.INDEX, changed=(".github/index.json",), path=".github/index.json")
+
+        # Assert
+        self.assertEqual(("full", [".github/index.json"]), (result["scope"], result["nonDocumentation"]))
+
+    def test_index_that_does_not_have_the_documented_form_stays_protected(self):
+        # Arrange
+        cases = {
+            "unknown schema version": {"schema_version": 2, "decisions": [self.ENTRY]},
+            "boolean schema version": {"schema_version": True, "decisions": [self.ENTRY]},
+            "record that is not tracked": {"schema_version": 1, "decisions": [{**self.ENTRY, "path": "D-002.md"}]},
+            "record that is not Markdown": {"schema_version": 1, "decisions": [{**self.ENTRY, "path": "notes.txt"}]},
+            "entry with an unknown key": {"schema_version": 1, "decisions": [{**self.ENTRY, "command": "run"}]},
+            "entry without a key": {"schema_version": 1, "decisions": [{"id": "D-001", "path": "D-001-first.md"}]},
+            "entry with a wrong type": {"schema_version": 1, "decisions": [{**self.ENTRY, "amends": "D-000"}]},
+            "decisions that are no list": {"schema_version": 1, "decisions": {"D-001": self.ENTRY}},
+        }
+        self.repository.write("docs/decisions/notes.txt", "notes")
+
+        for name, index in cases.items():
+            with self.subTest(name):
+                # Act
+                result = self.change_after(index, changed=("docs/decisions/index.json",))
+
+                # Assert
+                self.assertEqual(("full", ["docs/decisions/index.json"]),
+                                 (result["scope"], result["nonDocumentation"]))
+
+    def test_deleted_index_is_full(self):
+        # Arrange
+        self.repository.write("docs/decisions/index.json", json.dumps(self.INDEX))
+        self.repository.base = self.repository.commit()
+        (self.repository.root / "docs/decisions/index.json").unlink()
+
+        # Act
+        result = self.repository.classify()
+
+        # Assert
+        self.assertEqual(("full", ["docs/decisions/index.json"]), (result["scope"], result["nonDocumentation"]))
 
 
 class GlobRegexTests(unittest.TestCase):

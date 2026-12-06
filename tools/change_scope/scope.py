@@ -7,7 +7,6 @@ Anything else, and every event that is not a pull request, is a full change.
 
 from __future__ import annotations
 
-import bisect
 import fnmatch
 import json
 import os
@@ -37,15 +36,17 @@ REFERENCE_ITEMS = {"PackageReference", "PackageVersion", "GlobalPackageReference
                    "ProjectReference", "FrameworkReference", "Using", "InternalsVisibleTo", "AssemblyAttribute",
                    "Folder"}
 PROPERTY = re.compile(r"[$@%]\([^)]*\)")
-URL = re.compile(r"[a-z][a-z0-9+.-]*://[^\s\"'<>()]+")
-# A stem or directory name counts only between quote, slash, backslash, angle-bracket or equals characters, as in
-# Path.Combine(root, "docs"), root / "docs", <DocDir>docs</DocDir> or Include="..\docs\x".
-PATH_BOUNDARY = r"[\"'`/<>=]"
 # Marks a project-relative value that continues $(MSBuildProjectDirectory) without a separator.
 GLUED = "\0"
 # WHY: A bound against reading large data files; text that opens a file by name is far smaller.
 MAX_SCANNED_BYTES = 5 * 1024 * 1024
 SCOPES = ("docs", "full")
+JSON_PATTERN = "**/*.json"
+INDEX_NAME = "index.json"
+INDEX_FIELDS = {"schema_version", "decisions"}
+INDEX_TEXT_FIELDS = ("id", "title", "status", "date", "path")
+INDEX_LIST_FIELDS = ("supersedes", "amends", "amended_by", "depends_on")
+INDEX_ENTRY_FIELDS = {*INDEX_TEXT_FIELDS, *INDEX_LIST_FIELDS, "superseded_by"}
 
 
 class ScopeError(RuntimeError):
@@ -85,7 +86,7 @@ def tracked_files(root: Path) -> list[str]:
     return sorted(path.relative_to(root).as_posix() for path in root.rglob("*") if path.is_file())
 
 
-def build_inputs(root: Path, files: list[str] | None = None) -> dict:
+def build_inputs(root: Path, files: list[str] | None = None, patterns: list[str] | None = None) -> dict:
     """Return what MSBuild can read: project directories, referenced paths, globs, file-name patterns and links."""
     files = tracked_files(root) if files is None else files
     inputs = {"directories": set(), "paths": set(), "globs": [], "names": set(), "projectRelative": set(),
@@ -136,7 +137,7 @@ def build_inputs(root: Path, files: list[str] | None = None) -> dict:
                     _add_candidate(inputs, root, project.parent, value.strip())
 
     _resolve_project_relative(inputs, root)
-    _expand_name_templates(inputs, root, files, definitions)
+    _expand_name_templates(inputs, root, _property_sources(files, patterns or []), definitions)
     _follow_links(inputs)
     inputs["globs"] = list(dict.fromkeys(inputs["globs"]))
     # One expression for every glob and file-name pattern: matching them one by one recompiles each pattern for
@@ -217,6 +218,28 @@ def _expand_name_templates(inputs: dict, root: Path, files: list[str], definitio
             names = {name.replace(f"$({prop})", value) for name in names for value in values}
 
         inputs["names"].update(name for name in names if name)
+
+
+def _property_sources(files: list[str], patterns: list[str]) -> list[str]:
+    """Return the tracked files that can set an MSBuild property for a build."""
+    # WHY: A global property is set by a command line or an environment, which scripts, workflows and other
+    # configuration write. A document only describes: "RepositoryDocs: the folder of the guides" in Markdown or
+    # in a declared document sets nothing, so prose must not make every file a possible build input. A protected
+    # file below a declared path (docs/build.sh) still counts.
+    # https://learn.microsoft.com/visualstudio/msbuild/msbuild-properties#global-properties
+    sources = []
+    for name in files:
+        pure = PurePosixPath(name)
+        if name.lower().endswith(".md"):
+            continue
+
+        if (any(pure.full_match(pattern) for pattern in patterns)
+                and not any(pure.full_match(pattern) for pattern in NEVER_DOCUMENTATION)):
+            continue
+
+        sources.append(name)
+
+    return sources
 
 
 def _texts(root: Path, files: list[str]) -> dict[str, str]:
@@ -386,10 +409,68 @@ def _add_input(inputs: dict, root: Path, directory: Path, value: str) -> None:
         return
 
 
+def _protected(pure: PurePosixPath, generated_index: bool) -> bool:
+    """Return whether a path is of a kind that is never documentation."""
+    # A generated decision index is exempt from the JSON rule only; every other rule, .github/** first, still holds.
+    return any(pure.full_match(pattern) for pattern in NEVER_DOCUMENTATION
+               if not (generated_index and pattern == JSON_PATTERN))
+
+
+def _is_index_entry(entry: object, directory: PurePosixPath, tracked: set[str]) -> bool:
+    """Return whether an index entry has the documented form and names a tracked record of its directory."""
+    if not isinstance(entry, dict) or set(entry) != INDEX_ENTRY_FIELDS:
+        return False
+
+    if (not all(isinstance(entry[field], str) for field in INDEX_TEXT_FIELDS)
+            or not all(isinstance(entry[field], list) and all(isinstance(item, str) for item in entry[field])
+                       for field in INDEX_LIST_FIELDS)
+            or not (entry["superseded_by"] is None or isinstance(entry["superseded_by"], str))):
+        return False
+
+    path = entry["path"]
+    return (path.lower().endswith(".md") and "/" not in path and "\\" not in path
+            and (directory / path).as_posix() in tracked)
+
+
+def decision_indexes(root: Path, files: list[str], patterns: list[str]) -> set[str]:
+    """Return the generated decision indexes below the documentation paths."""
+    # WHY: "madr-check index write" generates index.json next to the decision records and "index check" keeps it
+    # equal to them, so it changes with every record. Only the documented form counts: schema_version 1, "a reader
+    # [...] refuses a schema_version it does not know", and entries with exactly the documented keys whose path is
+    # a tracked Markdown record of the same directory. A newer form stays protected until this tool knows it, and
+    # so does every other JSON file. https://github.com/kdominic89/madr-check#the-data-index
+    tracked = set(files)
+    result = set()
+    for name in files:
+        pure = PurePosixPath(name)
+        if (pure.name != INDEX_NAME or _protected(pure, True)
+                or not any(pure.full_match(pattern) for pattern in patterns)):
+            continue
+
+        path = root / name
+        try:
+            if path.is_symlink() or path.stat().st_size > MAX_SCANNED_BYTES:
+                continue
+
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+
+        if not isinstance(data, dict) or set(data) != INDEX_FIELDS:
+            continue
+
+        version, entries = data["schema_version"], data["decisions"]
+        if (type(version) is int and version == 1 and isinstance(entries, list)
+                and all(_is_index_entry(entry, pure.parent, tracked) for entry in entries)):
+            result.add(name)
+
+    return result
+
+
 def is_documentation(path: str, patterns: list[str], inputs: dict) -> bool:
     """Return whether a changed path is documentation that no build, test or package reads."""
     pure = PurePosixPath(path)
-    if any(pure.full_match(pattern) for pattern in NEVER_DOCUMENTATION):
+    if _protected(pure, path in inputs.get("decisionIndexes", ())):
         return False
 
     # WHY: A tracked symbolic link can point anywhere, inside or outside the checkout, so a changed link is never
@@ -431,101 +512,22 @@ def changed_paths_and_links(root: Path, base: str, head: str) -> tuple[list[str]
     return sorted(paths), links
 
 
-def references(root: Path, files: list[str], patterns: list[str], candidates: list[str]) -> dict[str, list[str]]:
-    """Return, for each candidate, the tracked non-documentation files that mention it as a path or path part."""
-    if not candidates:
-        return {}
-
-    texts = {}
-    for name in files:
-        # WHY: Markdown links and documentation files read nothing; every other tracked file, code, tests, scripts,
-        # MSBuild and workflow files, may open a documentation file by name.
-        # The policy is the contract that names the documentation, not a file that reads it; a file with a
-        # protected extension (docs/check.py) can read one even below a documentation path.
-        pure = PurePosixPath(name)
-        protected = any(pure.full_match(pattern) for pattern in NEVER_DOCUMENTATION)
-        if (name == POLICY_PATH.as_posix() or name.lower().endswith(".md")
-                or (not protected and any(pure.full_match(pattern) for pattern in patterns))):
-            continue
-
-        path = root / name
-        try:
-            if path.is_symlink():
-                content = os.readlink(path)
-            else:
-                data = path.read_bytes()
-                if len(data) > MAX_SCANNED_BYTES or b"\0" in data[:8000]:
-                    continue
-
-                content = data.decode("utf-8", "ignore")
-        except OSError:
-            continue
-
-        # WHY: MSBuild unescapes %XX in item specifications ("guide%3Bv2.md" is guide;v2.md), and a URL such as
-        # https://github.com/.../blob/main/docs/x.md names a web page, not a file of the checkout.
-        # https://learn.microsoft.com/visualstudio/msbuild/special-characters-to-escape
-        lowered = content.lower()
-        texts[name] = URL.sub(" ", f"{lowered}\n{unquote(lowered)}").replace("\\", "/")
-
-    # One text with file offsets: each token is searched once over everything, not once per file, and the
-    # directory token shared by every file below docs/ is searched only once.
-    names, starts, chunks, offset = [], [], [], 0
-    for name, text in texts.items():
-        names.append(name)
-        starts.append(offset)
-        chunks.append(text)
-        offset += len(text) + 1
-
-    corpus = "\0".join(chunks)
-    cache: dict[tuple[str, bool], list[str]] = {}
-
-    def mentioned(token: str, bounded: bool) -> list[str]:
-        key = (token, bounded)
-        if key not in cache:
-            expression = re.compile(f"{PATH_BOUNDARY}{re.escape(token)}{PATH_BOUNDARY}" if bounded
-                                    else re.escape(token))
-            found, position = [], 0
-            while (match := expression.search(corpus, position)) is not None:
-                index = bisect.bisect_right(starts, match.start()) - 1
-                found.append(names[index])
-                # One mention is enough; continue in the next file.
-                position = starts[index + 1] if index + 1 < len(starts) else len(corpus)
-
-            cache[key] = found
-
-        return cache[key]
-
-    result = {}
-    for candidate in candidates:
-        pure = PurePosixPath(candidate.lower())
-        found = dict.fromkeys(name for index in range(len(pure.parts))
-                              for name in mentioned(PurePosixPath(*pure.parts[index:]).as_posix(), False))
-        for part in sorted({pure.stem, *pure.parts[:-1]}):
-            if part:
-                found.update(dict.fromkeys(mentioned(part, True)))
-
-        if found:
-            result[candidate] = sorted(found)[:5]
-
-    return result
-
-
 def classify(root: Path, base: str, head: str) -> dict:
     """Return the scope of the change from base to head, judged by the policy and the tracked files at root."""
     patterns = load_policy(root)
     paths, links = changed_paths_and_links(root, base, head)
     files = tracked_files(root)
-    inputs = build_inputs(root, files)
+    inputs = build_inputs(root, files, patterns)
     inputs["linkPaths"].update(links)
-    others = [path for path in paths if not is_documentation(path, patterns, inputs)]
-    # WHY: Static MSBuild evaluation cannot see a task or test that opens a file by name, so a documentation file
-    # stays documentation only while nothing else in the repository names it, its file name, its stem or one of its
-    # directories as a path part. Any such mention makes the change full.
-    referenced = references(root, files, patterns, [path for path in paths if path not in others]) if patterns else {}
-    others = sorted({*others, *referenced})
+    inputs["decisionIndexes"] = decision_indexes(root, files, patterns)
+    # WHY: The policy is the repository's declaration that nothing reads these paths. It is overruled only by what
+    # the tracked files state: a protected file type, a project directory, or a path a project includes or packs.
+    # Whether a test or script opens a declared document by name is not searched for: words in source text do not
+    # say what a program reads, and a repository's tests check its packages, not its documents. A run on a push to
+    # main is always full, so a test that reads a document after all fails there.
+    others = sorted(path for path in paths if not is_documentation(path, patterns, inputs))
     scope = "docs" if patterns and paths and not others else "full"
-    return {"scope": scope, "paths": len(paths), "nonDocumentation": others[:20],
-            "references": {name: referenced[name] for name in sorted(referenced)[:20]}}
+    return {"scope": scope, "paths": len(paths), "nonDocumentation": others[:20]}
 
 
 def judge(results: dict, scope: str, skippable: list[str]) -> list[str]:
