@@ -13,6 +13,8 @@ entries stay under Unreleased.
 
 ## [Unreleased]
 
+## [0.8.2] - 2026-12-06
+
 ### Changed
 
 - `change-scope` no longer searches source text for the names of declared
