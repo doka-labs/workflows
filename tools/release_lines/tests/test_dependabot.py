@@ -129,7 +129,166 @@ class RenderTests(unittest.TestCase):
             dependabot.render(policy(), template)
 
         # Assert
-        self.assertIn("belong to the generator", str(raised.exception))
+        self.assertIn("belongs to the generator", str(raised.exception))
+
+    def test_template_rule_with_a_version_range_for_a_framework_package_fails(self):
+        # Arrange
+        template = TEMPLATE.replace(
+            "      - dependency-name: MySqlConnector\n        update-types:\n"
+            "          - version-update:semver-major\n",
+            "      - dependency-name: Microsoft.EntityFrameworkCore\n        versions: [\">=11.0.0\"]\n")
+
+        # Act
+        with self.assertRaises(dependabot.DependabotError) as raised:
+            dependabot.render(policy(), template)
+
+        # Assert
+        self.assertIn("belongs to the generator", str(raised.exception))
+
+    def test_template_rule_with_a_version_range_after_a_blank_line_fails(self):
+        # Arrange
+        template = TEMPLATE.replace(
+            "      - dependency-name: MySqlConnector\n        update-types:\n"
+            "          - version-update:semver-major\n",
+            "      - dependency-name: Microsoft.EntityFrameworkCore\n        update-types:\n"
+            "          - version-update:semver-minor\n\n        versions: [\">=10.0.1\"]\n")
+
+        # Act
+        with self.assertRaises(dependabot.DependabotError) as raised:
+            dependabot.render(policy(), template)
+
+        # Assert
+        self.assertIn("belongs to the generator", str(raised.exception))
+
+    def test_template_rule_with_the_name_after_its_version_range_fails(self):
+        # Arrange
+        template = TEMPLATE.replace(
+            "      - dependency-name: MySqlConnector\n        update-types:\n"
+            "          - version-update:semver-major\n",
+            "      - versions: [\">=10.0.1\"]\n        dependency-name: Microsoft.EntityFrameworkCore\n")
+
+        # Act
+        with self.assertRaises(dependabot.DependabotError) as raised:
+            dependabot.render(policy(), template)
+
+        # Assert
+        self.assertIn("starts with '- dependency-name: <name>'", str(raised.exception))
+
+    def test_template_rule_for_a_package_a_framework_pattern_covers_fails(self):
+        for name in ("Microsoft.EntityFrameworkCore.Relational", '"*"', '"Microsoft.*"'):
+            with self.subTest(name=name):
+                # Arrange
+                template = TEMPLATE.replace(
+                    "      - dependency-name: MySqlConnector\n        update-types:\n"
+                    "          - version-update:semver-major\n",
+                    f"      - dependency-name: {name}\n        versions: [\">=10.0.1\"]\n")
+
+                # Act
+                with self.assertRaises(dependabot.DependabotError) as raised:
+                    dependabot.render(policy(), template)
+
+                # Assert
+                self.assertIn("belongs to the generator", str(raised.exception))
+
+    def test_template_rule_for_another_package_keeps_its_version_range(self):
+        # Arrange
+        own_rule = ("      # WHY: The floor stays.\n      - dependency-name: MySqlConnector\n"
+                    "        update-types:\n          - version-update:semver-minor\n\n"
+                    "        versions:\n          - \">= 3.0.0, < 4.0.0\"\n")
+        template = TEMPLATE.replace(
+            "      - dependency-name: MySqlConnector\n        update-types:\n"
+            "          - version-update:semver-major\n", own_rule)
+
+        # Act
+        rendered = dependabot.render(policy(), template)
+
+        # Assert
+        self.assertIn(own_rule, rendered)
+
+    def test_template_rule_with_a_comment_after_its_name_fails(self):
+        # Arrange
+        template = TEMPLATE.replace(
+            "      - dependency-name: MySqlConnector\n        update-types:\n"
+            "          - version-update:semver-major\n",
+            "      - dependency-name: Microsoft.EntityFrameworkCore # EF Core\n        versions: [\">=10.0.1\"]\n")
+
+        # Act
+        with self.assertRaises(dependabot.DependabotError) as raised:
+            dependabot.render(policy(), template)
+
+        # Assert
+        self.assertIn("on its own line", str(raised.exception))
+
+    def test_template_rule_continues_after_a_comment_indented_like_the_key(self):
+        # Arrange
+        template = TEMPLATE.replace(
+            "      - dependency-name: MySqlConnector\n        update-types:\n"
+            "          - version-update:semver-major\n",
+            "      - dependency-name: Microsoft.EntityFrameworkCore\n        update-types:\n"
+            "          - version-update:semver-minor\n    # comment\n        versions: [\">=10.0.1\"]\n")
+
+        # Act
+        with self.assertRaises(dependabot.DependabotError) as raised:
+            dependabot.render(policy(), template)
+
+        # Assert
+        self.assertIn("belongs to the generator", str(raised.exception))
+
+    def test_generated_rules_follow_a_template_rule_that_contains_a_comment(self):
+        # Arrange
+        own_rule = ("      - dependency-name: MySqlConnector\n        update-types:\n"
+                    "          - version-update:semver-minor\n    # comment\n"
+                    "        versions:\n          - \">= 3.0.0, < 4.0.0\"\n")
+        template = TEMPLATE.replace(
+            "      - dependency-name: MySqlConnector\n        update-types:\n"
+            "          - version-update:semver-major\n", own_rule)
+
+        # Act
+        rendered = dependabot.render(policy(), template)
+
+        # Assert
+        self.assertIn(own_rule + '      - dependency-name: "Microsoft.EntityFrameworkCore"\n', rendered)
+
+    def test_template_rule_in_an_unknown_form_fails(self):
+        for rule in ("      - dependency-name: &name Microsoft.EntityFrameworkCore\n",
+                     "      - {dependency-name: Microsoft.EntityFrameworkCore, versions: [\">=1\"]}\n",
+                     "      - dependency-name: MySqlConnector\n       versions: [\">=1\"]\n",
+                     "      - dependency-name: MySqlConnector\n        dependency-name: Microsoft.EntityFrameworkCore\n"):
+            with self.subTest(rule=rule):
+                # Arrange
+                template = TEMPLATE.replace(
+                    "      - dependency-name: MySqlConnector\n        update-types:\n"
+                    "          - version-update:semver-major\n", rule)
+
+                # Act
+                with self.assertRaises(dependabot.DependabotError):
+                    dependabot.render(policy(), template)
+
+    def test_template_rule_without_a_dependency_name_fails(self):
+        # Arrange
+        template = TEMPLATE.replace("      - dependency-name: MySqlConnector\n", "      - versions: [\">=1\"]\n")
+
+        # Act
+        with self.assertRaises(dependabot.DependabotError) as raised:
+            dependabot.render(policy(), template)
+
+        # Assert
+        self.assertIn("starts with '- dependency-name: <name>'", str(raised.exception))
+
+    def test_template_may_ignore_minor_and_patch_updates_of_a_framework_package(self):
+        # Arrange
+        own_rule = ("      - dependency-name: Microsoft.EntityFrameworkCore\n        update-types:\n"
+                    "          - version-update:semver-minor\n          - version-update:semver-patch\n")
+        template = TEMPLATE.replace(
+            "      - dependency-name: MySqlConnector\n        update-types:\n"
+            "          - version-update:semver-major\n", own_rule)
+
+        # Act
+        rendered = dependabot.render(policy(), template)
+
+        # Assert
+        self.assertIn(own_rule, rendered)
+        self.assertIn('      - dependency-name: "Microsoft.EntityFrameworkCore"\n        versions:', rendered)
 
     def test_sdk_template_rule_fails(self):
         # Arrange

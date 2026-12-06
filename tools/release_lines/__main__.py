@@ -108,10 +108,22 @@ def main(argv: list[str] | None = None) -> int:
 
         if args.command == "pr-qualification":
             api = GitHub()
-            authority = coordinator.observe_pull_request_authority(api, environment.get("GITHUB_REPOSITORY", ""),
-                                                                   ("lines", "qualification"))
+            repository = environment.get("GITHUB_REPOSITORY", "")
+            authority = coordinator.observe_pull_request_authority(api, repository, ("lines", "qualification"),
+                                                                   allow_missing=True)
             event = json.loads(Path(environment["GITHUB_EVENT_PATH"]).read_text(encoding="utf-8"))
-            tree, predicate = qualification.pr_predicate(api, authority["policy"], environment, event,
+            authoritative = authority["policy"]
+            if authoritative is None:
+                # WHY: The first policy itself arrives through a pull request against main (check_pr_base). Until
+                # main has one, no rule exists that the change could evade, so the checkout's validated policy
+                # names the gates; without this the pull request that adopts the workflows could never be attested
+                # and its merge could not be released. The release qualification verifies the attestation against
+                # the policy main holds by then.
+                base = event.get("pull_request", {}).get("base", {}).get("ref", "")
+                policy.check_pr_base(None, f"refs/heads/{base}")
+                authoritative = policy.load_policy(args.root.resolve(), repository=repository)
+
+            tree, predicate = qualification.pr_predicate(api, authoritative, environment, event,
                                                          args.root.resolve())
             subject = attestation.tree_subject(args.output, tree)
             attestation.write_predicate(args.output / "predicate.json", predicate)

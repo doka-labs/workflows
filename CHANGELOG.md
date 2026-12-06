@@ -13,6 +13,40 @@ entries stay under Unreleased.
 
 ## [Unreleased]
 
+### Added
+
+- The README describes how an existing repository adopts the workflows: the
+  content of the adopting pull request, the checks that use the policy of
+  the checkout while `main` has none, the repository settings to change
+  before the merge, and that a version which changes the schema of the
+  release policy is updated on every active line together.
+
+### Changed
+
+- `.github/dependabot-template.yml` may carry its own ignore rule for a
+  framework package when it lists only the update types `semver-minor` and
+  `semver-patch`. Before, every template rule for a framework package was
+  rejected, so a repository could not keep a framework package on a reviewed
+  patch range. The ceiling of the next major stays the generator's.
+- The check of the template's ignore rules reads each rule to its end and
+  compares names as Dependabot does. Before, it compared only identical
+  names, so a version range for `Prefix.Package` passed although the policy
+  lists `Prefix.*`. A template with such a rule now fails, and so does an
+  ignore rule of a `dotnet-sdk` or `nuget` entry that does not start with
+  `- dependency-name: <name>` or carries a comment at the end of a line.
+
+### Fixed
+
+- The pull request that adds the first `.github/release-policy.json` of a
+  repository failed `release-pr-attestation.yml` with "GitHub request
+  returned an unsuccessful HTTP status": the attestation read the policy on
+  `main`, which did not exist yet, although `release-policy-check.yml`
+  accepts that case. The merge of that pull request therefore had no
+  qualification and could not be released. While `main` has no policy, the
+  attestation of a pull request into `main` now takes the gates from the
+  policy of the checkout, which the policy check of the same pull request
+  validates; with a policy on `main`, the gates still come from `main`.
+
 ## [0.8.0] - 2026-12-03
 
 ### Changed
