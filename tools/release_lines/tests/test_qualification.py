@@ -141,7 +141,7 @@ class TestResultTests(unittest.TestCase):
         # Assert
         self.assertIn("Doka.Other.Tests, which is not a test project", message)
 
-    def test_same_test_in_two_files_fails(self):
+    def test_same_result_file_twice_fails(self):
         # Arrange
         results = [("Doka.Example.Tests", "Passed", None), ("Doka.Example.FunctionalTests", "Passed", None)]
         files = {"a.trx": results, "b.trx": results}
@@ -150,7 +150,22 @@ class TestResultTests(unittest.TestCase):
         message = self.failure(files)
 
         # Assert
-        self.assertIn("appears in a.trx and b.trx", message)
+        self.assertIn("a.trx and", message)
+        self.assertIn("b.trx are the same result file", message)
+
+    def test_same_tests_in_the_runs_of_two_engines_are_counted_in_both(self):
+        # Arrange
+        first = [("Doka.Example.Tests", "Passed", None), ("Doka.Example.FunctionalTests", "Passed", None)]
+        second = [("Doka.Example.Tests", "Passed", None),
+                  ("Doka.Example.FunctionalTests", "NotExecuted", "not on this engine")]
+        files = {"engine-a.trx": first, "engine-b.trx": second}
+
+        # Act
+        summary = self.check(files, {"Doka.Example.FunctionalTests"})
+
+        # Assert
+        self.assertEqual([(1, 1, 2), (2, 0, 2)],
+                         [(item["passed"], item["skipped"], len(item["trx"])) for item in summary])
 
     def test_skip_with_reason_in_named_project_passes(self):
         # Arrange
@@ -269,6 +284,19 @@ class MeasuredTrxTests(unittest.TestCase):
 
         # Assert
         self.assertEqual({("Passed", ""), ("NotExecuted", "static reason")}, results)
+
+    def test_theory_with_one_test_id_for_all_its_results_is_counted_per_result(self):
+        # Arrange
+        assembly = "Doka.EntityFrameworkCore.MySql.Tests"
+        projects = {assembly: f"tests/{assembly}/{assembly}.csproj"}
+        results = qualification.read_trx(DATA / "xunit-v2-vstest-theory.trx")
+
+        # Act
+        summary = qualification.check_tests([DATA / "xunit-v2-vstest-theory.trx"], projects, set())
+
+        # Assert
+        self.assertEqual(1, len({result["testId"] for result in results}))
+        self.assertEqual([(assembly, 2, 0)], [(item["assembly"], item["passed"], item["skipped"]) for item in summary])
 
 
 class RestoreQualificationTests(unittest.TestCase):

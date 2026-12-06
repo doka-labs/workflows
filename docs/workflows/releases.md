@@ -35,7 +35,10 @@ between them:
 3. `release-qualification.yml`: the line and version fit the release policy,
    the commit's tree carries a pull request qualification, the candidate's
    own gate jobs succeeded and the TRX results of every test project are
-   complete. Every release package must come from a project that sets
+   complete: every test project has results, no test failed, a skip has a
+   reason and its project is named in the policy, and no result file occurs
+   twice. The same test may occur in several result files, for example once
+   per database engine; every result counts. Every release package must come from a project that sets
    `EnablePackageValidation` in the pack configuration (`pack-configuration`,
    default `Release`). The job builds those projects, installs
    `Microsoft.DotNet.ApiCompat.Tool` of the checkout's SDK version from its
@@ -320,12 +323,22 @@ shown as a gap; nothing is added to an immutable release.
 The pages show coverage per assembly and class with the floors of that
 release, a treemap and hotspots, the history with a comparison of any two
 releases, every measured line with a link to the file at the release's
-commit, test executions per project, the gates and the provenance of the
+commit, test executions and runs per project, the gates and the provenance of the
 numbers. Each page holds a table of the documentation release that needs no
 JavaScript. Charts use Apache ECharts 6.1.0, which the site serves itself;
 `tools/quality_dashboard/assets/vendor/echarts.lock.json` names its source and
 digests. To update it, replace the three files from the new npm package,
 update the lock file and run the tool tests.
+
+The badges are drawn in the form of the workflow status badge of GitHub:
+rounded, with a vertical gradient in both halves and an icon in front of the
+label. The icons are three files of Octicons 19.43.0 under
+`tools/quality_dashboard/icons/`, with their license;
+`octicons.lock.json` there names their source and digests. The site
+publishes the license as `quality/badges/LICENSE-octicons.txt`, and every
+badge names it. The color of a
+coverage badge follows the percentage alone, in the steps 90, 75 and 50:
+green and yellow with dark text, orange and red with white text.
 
 The release that owns the site is the highest stable one. When another
 release is published (a maintenance release, or a pre-release after a stable

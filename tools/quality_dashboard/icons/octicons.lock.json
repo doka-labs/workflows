@@ -1,0 +1,30 @@
+{
+  "name": "@primer/octicons",
+  "version": "19.43.0",
+  "license": "MIT",
+  "source": "https://registry.npmjs.org/@primer/octicons/-/octicons-19.43.0.tgz",
+  "sourceIntegrity": "sha512-sOFYFCvZm6Nk7SgjfGk801rWIN2XzwsbDrDLzJcQi+YeeFBWMCgEX9OPJc7/9HDYAUF3LeYiAFgXFDWeiPl1kA==",
+  "retrieved": "2026-12-06",
+  "files": {
+    "code-16.svg": {
+      "from": "package/build/svg/code-16.svg",
+      "bytes": 427,
+      "sha256": "5ce3080af3a604a85079d9567dd8bfca2d68a7e49d91a753a25402a2e2489733"
+    },
+    "git-branch-16.svg": {
+      "from": "package/build/svg/git-branch-16.svg",
+      "bytes": 444,
+      "sha256": "84ae1a58865c941edbd1c648c8910aa69db3f9a84e8574fcea8526f64be2928e"
+    },
+    "shield-check-16.svg": {
+      "from": "package/build/svg/shield-check-16.svg",
+      "bytes": 800,
+      "sha256": "d7bcac8b3396f80c674ed453a80fce894a7e3d65a032041f9164694aa23938c6"
+    },
+    "LICENSE": {
+      "from": "package/LICENSE",
+      "bytes": 1068,
+      "sha256": "da259c8bd0de62713ccdcf88910aebca810644f98c2c912bad814fc79ea778df"
+    }
+  }
+}
