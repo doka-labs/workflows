@@ -9,7 +9,8 @@ import sys
 from pathlib import Path
 
 from tools.dependency_audit.audit import AuditError
-from tools.release_lines import attestation, coordinator, dependabot, guard, policy, qualification, toolchain
+from tools.release_lines import (artifacts, attestation, coordinator, dependabot, guard, policy, qualification,
+                                 toolchain)
 from tools.release_lines.github import GitHub, GitHubError, PacedGitHub
 
 
@@ -60,6 +61,10 @@ def main(argv: list[str] | None = None) -> int:
     pr.add_argument("--output", type=Path, required=True)
     restore = commands.add_parser("restore-qualification", help="Restore the locked graph for release qualification.")
     restore.add_argument("--root", type=Path, required=True)
+    results = commands.add_parser("download-artifacts",
+                                  help="Extract this run's artifacts with a matching name, one directory each.")
+    results.add_argument("--pattern", required=True, help="Name pattern of the artifacts, as a shell glob.")
+    results.add_argument("--output", type=Path, required=True)
     qualify = commands.add_parser("qualify", help="Qualify a release candidate and write its predicates.")
     qualify.add_argument("--root", type=Path, required=True)
     qualify.add_argument("--version", required=True)
@@ -134,6 +139,12 @@ def main(argv: list[str] | None = None) -> int:
 
         if args.command == "restore-qualification":
             qualification.restore_projects(args.root.resolve())
+            return 0
+
+        if args.command == "download-artifacts":
+            names = artifacts.download(GitHub(), environment["GITHUB_REPOSITORY"], int(environment["GITHUB_RUN_ID"]),
+                                       args.pattern, args.output.resolve())
+            print(f"Extracted {len(names)} artifact(s): {', '.join(names) or 'none'}.")
             return 0
 
         if args.command == "qualify":

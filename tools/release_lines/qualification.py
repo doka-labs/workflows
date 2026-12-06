@@ -348,7 +348,8 @@ def read_trx(path: Path) -> list[dict]:
     return results
 
 
-def check_tests(trx_files: list[Path], projects: dict[str, str], skip_projects: set[str]) -> list[dict]:
+def check_tests(trx_files: list[Path], projects: dict[str, str], skip_projects: set[str], *,
+                root: Path | None = None) -> list[dict]:
     """Require complete and passing results for every test project, and no result file twice."""
     if not trx_files:
         raise QualificationError("No TRX test results were provided.")
@@ -367,16 +368,17 @@ def check_tests(trx_files: list[Path], projects: dict[str, str], skip_projects: 
             raise QualificationError(f"{seen[digest]} and {path.parent.name}/{path.name} are the same result file.")
 
         seen[digest] = f"{path.parent.name}/{path.name}"
-        touched = set()
+        touched = {}
         for result in read_trx(path):
             assembly = result["assembly"]
             if assembly not in summary:
                 raise QualificationError(f"{path.name} contains results of {assembly}, which is not a test project.")
 
-            touched.add(assembly)
+            counts = touched.setdefault(assembly, {"passed": 0, "skipped": 0})
             outcome = result["outcome"]
             if outcome == "Passed":
                 summary[assembly]["passed"] += 1
+                counts["passed"] += 1
             elif outcome == "NotExecuted":
                 # WHY: Skips are accepted only in projects the policy names, and only with a reason; whether the
                 # reason is right is checked by the repository's own tests (for MySql its specification ledger).
@@ -388,11 +390,19 @@ def check_tests(trx_files: list[Path], projects: dict[str, str], skip_projects: 
                     raise QualificationError(f"{assembly} skipped test {result['testId']} without a reason.")
 
                 summary[assembly]["skipped"] += 1
+                counts["skipped"] += 1
             else:
                 raise QualificationError(f"Test {result['testId']} of {assembly} ended with {outcome}.")
 
-        for assembly in touched:
-            summary[assembly]["trx"].append({"file": path.name, "sha256": digest})
+        # WHY: The totals of a project add up all its runs, for example one per database engine. Each file
+        # therefore records its own counts and its run; the file names alone repeat from run to run. The run is
+        # the first directory below the result directory, where the results of each artifact are extracted under
+        # the name of the artifact (artifacts.download); a file directly in the result directory belongs to the
+        # one run that directory holds.
+        below = path.relative_to(root).parts if root is not None else ()
+        run = below[0] if len(below) > 1 else path.parent.name
+        for assembly, counts in touched.items():
+            summary[assembly]["trx"].append({"file": path.name, "sha256": digest, "run": run, **counts})
 
     empty = sorted(name for name, item in summary.items() if item["passed"] + item["skipped"] == 0)
     if empty:
@@ -605,7 +615,7 @@ def qualify(api, environment: dict, root: Path, *, version: str, qualification_o
                           "attempt": int(environment["GITHUB_RUN_ATTEMPT"])})
 
     skips = {item["project"] for item in policy["qualification"]["testResults"]["skips"]}
-    tests = check_tests(sorted(trx_dir.rglob("*.trx")), test_projects(root), skips)
+    tests = check_tests(sorted(trx_dir.rglob("*.trx")), test_projects(root), skips, root=trx_dir)
     with tempfile.TemporaryDirectory(prefix="package-validation-") as work:
         validated = require_package_validation(root, policy["release"]["packages"], package_dir=package_dir,
                                                version=version, configuration=pack_configuration, work=Path(work),

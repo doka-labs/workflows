@@ -3,7 +3,7 @@ import json
 
 from tools.coverage import evidence
 from tools.quality_dashboard import catalog, comparison
-from tools.release_lines import qualification
+from tools.release_lines import attestation, qualification
 from tools.release_lines.tests.test_evidence_binding import VERSION
 from tools.release_publication.tests.test_evidence_assets import EvidenceAssetTestCase
 
@@ -73,6 +73,45 @@ class BuildTests(CatalogTestCase):
             ([f"v{VERSION}"], "passed", [("candidate.json", self.manifest["commit"], "refs/heads/main")]),
             ([entry["tag"] for entry in entries], entries[0]["evidence"]["coverage"]["evaluation"]["status"],
              self.fake.verified))
+
+    def attesting(self, entries):
+        """Verify like the fake, and return the candidate's run and a qualification with the given result files."""
+        def verify(subject, repository, predicate_type, **options):
+            self.fake.verify(subject, repository, predicate_type, **options)
+            predicate = {"commit": self.manifest["commit"], "version": self.manifest["version"],
+                         "snapshot": {"qualificationOnly": False},
+                         "tests": [{"assembly": "Doka.Core.Tests", "trx": entries}]}
+            return [{"runId": 100001, "attempt": 1,
+                     "predicate": predicate if predicate_type == attestation.RELEASE_QUALIFICATION else {}}]
+
+        return verify
+
+    def test_runs_come_from_the_attested_qualification_of_the_candidate_run(self):
+        # Arrange
+        self.fake.add(f"v{VERSION}", self.files())
+        verify = self.attesting([{"file": "unit.trx", "sha256": "d" * 64, "run": "test-results-unit", "passed": 9,
+                                  "skipped": 1}])
+
+        # Act
+        entries = catalog.build(self.fake, REPOSITORY, verify=verify, download=self.fake.download)
+
+        # Assert
+        self.assertEqual([{"file": "unit.trx", "sha256": "d" * 64, "run": "test-results-unit", "passed": 9,
+                           "skipped": 1}], entries[0]["evidence"]["quality"]["tests"][0]["results"])
+
+    def test_release_qualified_before_the_runs_were_recorded_keeps_the_sum_without_its_artifacts(self):
+        # Arrange
+        self.fake.add(f"v{VERSION}", self.files())
+        verify = self.attesting([{"file": "unit.trx", "sha256": "d" * 64}])
+
+        # Act
+        entries = catalog.build(self.fake, REPOSITORY, verify=verify, download=self.fake.download)
+
+        # Assert
+        self.assertEqual(([{"file": "unit.trx", "sha256": "d" * 64}], (9, 1)),
+                         (entries[0]["evidence"]["quality"]["tests"][0]["results"],
+                          (entries[0]["evidence"]["quality"]["tests"][0]["passed"],
+                           entries[0]["evidence"]["quality"]["tests"][0]["skipped"])))
 
     def test_releases_are_ordered_by_version_precedence(self):
         # Arrange

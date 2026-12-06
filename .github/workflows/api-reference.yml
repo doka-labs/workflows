@@ -86,11 +86,14 @@ jobs:
     name: Build ${{ matrix.tag }}
     needs: plan
     # WHY: attestations read lets the dashboard verify the provenance of each release's candidate manifest, as the
-    # stage job of release-candidate.yml does for a draft.
+    # stage job of release-candidate.yml does for a draft. actions read lets it download the result files of the
+    # run of a release whose evidence holds only the sum of its test runs.
     # https://docs.github.com/en/rest/repos/attestations#list-attestations
+    # https://docs.github.com/en/rest/actions/artifacts#download-an-artifact
     permissions:
       contents: read
       attestations: read
+      actions: read
     runs-on: ${{ inputs.runs-on }}
     strategy:
       # WHY: The released tag is validated even when the site of another tag fails to build, and the reverse.

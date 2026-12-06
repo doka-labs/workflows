@@ -141,6 +141,26 @@ def _table(headers: list[str], rows: list[list[str]]) -> str:
     return f"<table><thead><tr>{head}</tr></thead><tbody>{body}</tbody></table>"
 
 
+def test_rows(tests: list[dict]) -> list[list[str]]:
+    """Return one table row per run of a test project, or one row with the sum when the runs are not recorded."""
+    rows = []
+    for item in tests:
+        # WHY: A project runs once per database engine or target, so a sum over its runs reads as a number of
+        # tests that no run has. Evidence written before 0.8.5 holds only that sum; its row says so.
+        if all("run" in entry for entry in item["results"]):
+            # WHY: A run is named by its artifact. The result file is added only where a project has two files
+            # in one artifact, since the file names repeat from run to run.
+            names = [entry["run"] for entry in item["results"]]
+            rows += [[item["assembly"],
+                      f"{entry['run']} ({entry['file']})" if names.count(entry["run"]) > 1 else entry["run"],
+                      str(entry["passed"]), str(entry["skipped"])] for entry in item["results"]]
+        else:
+            rows.append([item["assembly"], f"sum of {len(item['results'])} run(s)", str(item["passed"]),
+                         str(item["skipped"])])
+
+    return rows
+
+
 def static_summary(view: str, catalog: dict, summary: dict | None) -> str:
     """Return the table a page shows without JavaScript, for the documentation release."""
     tag = html.escape(catalog["documentationTag"])
@@ -148,11 +168,7 @@ def static_summary(view: str, catalog: dict, summary: dict | None) -> str:
         return f"<p>{tag} was released without quality evidence.</p>"
 
     if view == "tests":
-        # WHY: The numbers add up every run of a project, for example one per database engine, so the headers
-        # name executions and the runs they come from; "Passed" alone reads as a number of tests.
-        return _table(["Test project", "Passed executions", "Skipped executions", "Runs"],
-                      [[item["assembly"], str(item["passed"]), str(item["skipped"]), str(len(item["results"]))]
-                       for item in summary["tests"]])
+        return _table(["Test project", "Run", "Passed", "Skipped"], test_rows(summary["tests"]))
 
     if view == "gates":
         return _table(["Gate", "Kind", "Result"],

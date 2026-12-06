@@ -13,8 +13,8 @@ import tempfile
 from pathlib import Path
 
 from tools.coverage import coverage, evidence
-from tools.quality_dashboard import quality
-from tools.release_lines import attestation
+from tools.quality_dashboard import quality, runs
+from tools.release_lines import artifacts, attestation
 from tools.release_lines import policy as policies
 from tools.release_lines.github import GitHubError
 from tools.release_publication import publication
@@ -75,7 +75,7 @@ class _Order:
 
 
 def read_evidence(api, repository: str, release: dict, *, verify=attestation.verify,
-                  download=publication.asset_bytes) -> dict | None:
+                  download=publication.asset_bytes, artifact=artifacts.content) -> dict | None:
     """Return the verified evidence documents of a release, or None when it published none."""
     assets = publication.release_assets(api, repository, release)
     if publication.CANDIDATE not in assets:
@@ -103,8 +103,8 @@ def read_evidence(api, repository: str, release: dict, *, verify=attestation.ver
             # manifest after checking those digests against the attested qualification. Verifying that
             # provenance for the manifest's own commit and line therefore binds the evidence to the
             # qualification; a digest reported by the release API alone would not.
-            verify(root / publication.CANDIDATE, repository, attestation.SLSA_PROVENANCE,
-                   source_digest=manifest["commit"], source_ref=manifest["sourceRef"])
+            origins = verify(root / publication.CANDIDATE, repository, attestation.SLSA_PROVENANCE,
+                             source_digest=manifest["commit"], source_ref=manifest["sourceRef"])
             for name, digest in publication.expected_assets(manifest).items():
                 if name not in quality.ASSETS:
                     continue
@@ -119,9 +119,26 @@ def read_evidence(api, repository: str, release: dict, *, verify=attestation.ver
                 (root / name).write_bytes(content)
 
             publication.require_evidence(manifest, {"evidence": manifest["evidence"]}, root)
+            # WHY: The evidence holds one sum per test project. The runs come from the attested qualification of
+            # the candidate's own run, which records them since 0.9.0, and otherwise from the result files of
+            # that run while they exist; the sum is shown when neither has them.
+            report, kept = quality.parse((root / quality.QUALITY_ASSET).read_bytes()), None
+            if artifact is not None:
+                recorded = None
+                if origins:
+                    origin = attestation.latest(origins)
+                    recorded = runs.attested(report, publication.run_qualification(
+                        manifest, origin["runId"], origin["attempt"], verify=verify))
+
+                report, kept = (recorded, None) if recorded is not None else runs.recover(
+                    api, repository, report, download=artifact)
+
+            if kept is not None:
+                print(f"::notice::{release['tag']}: the test counts are the sum over the runs: {kept}.")
+
             return {"manifest": manifest, "manifestSha256": hashlib.sha256(data).hexdigest(),
                     "coverage": evidence.parse((root / quality.COVERAGE_ASSET).read_bytes()),
-                    "quality": quality.parse((root / quality.QUALITY_ASSET).read_bytes())}
+                    "quality": report}
     except (CatalogError, publication.PublicationError, GitHubError, coverage.CoverageError, KeyError) as error:
         # WHY: A release that names evidence must have it. An unverifiable file is reported and stops the build,
         # so the published site is kept instead of showing the release as if it had never measured anything.
@@ -144,18 +161,20 @@ def find_baseline(api, repository: str, version: str, line: str, *, verify=attes
     lower = [release for release in published(api, repository)
              if policies.compare_versions(release["version"], version) < 0]
     for release in reversed(lower):
-        found = read_evidence(api, repository, release, verify=verify, download=download)
+        # WHY: A baseline is compared by its coverage alone, so the result files of its run are not read.
+        found = read_evidence(api, repository, release, verify=verify, download=download, artifact=None)
         if found is not None and found["quality"]["identity"]["releaseLine"] == line:
             return {**release, "evidence": found}
 
     return None
 
 
-def build(api, repository: str, *, verify=attestation.verify, download=publication.asset_bytes) -> list[dict]:
+def build(api, repository: str, *, verify=attestation.verify, download=publication.asset_bytes,
+          artifact=artifacts.content) -> list[dict]:
     """Return every published release, lowest version first, each with its verified evidence or None."""
     entries = []
     for release in published(api, repository):
         entries.append({**release, "evidence": read_evidence(api, repository, release, verify=verify,
-                                                             download=download)})
+                                                             download=download, artifact=artifact)})
 
     return entries
