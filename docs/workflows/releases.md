@@ -248,6 +248,7 @@ jobs:
     permissions:
       contents: read
       attestations: read
+      actions: read
       pages: write
       id-token: write
     uses: doka-labs/workflows/.github/workflows/api-reference.yml@<commit-sha> # v<version>
@@ -323,7 +324,7 @@ shown as a gap; nothing is added to an immutable release.
 The pages show coverage per assembly and class with the floors of that
 release, a treemap and hotspots, the history with a comparison of any two
 releases, every measured line with a link to the file at the release's
-commit, test executions and runs per project, the gates and the provenance of the
+commit, the runs of every test project, the gates and the provenance of the
 numbers. Each page holds a table of the documentation release that needs no
 JavaScript. Charts use Apache ECharts 6.1.0, which the site serves itself;
 `tools/quality_dashboard/assets/vendor/echarts.lock.json` names its source and
@@ -350,7 +351,18 @@ before 0.6.0. Each build decides from the current release list whether its
 tag is deployed. If a release is published
 between the build and the deployment, the deployment stops and the run fails;
 run the job again to build from the current releases. The caller grants
-`attestations: read` in addition to the Pages permissions.
+`attestations: read` and `actions: read` in addition to the Pages
+permissions.
+
+The test page shows one row per run of a test project, for example one per
+database engine, named by the artifact of the run. Since
+0.9.0 the attested qualification of a release records the run and the counts
+of every result file, and the site build reads them from there;
+`quality-evidence.json` keeps its format, so a site build pinned to an
+earlier version still reads every release. For a release qualified before,
+the site build downloads the result files of the release run, counts every
+file whose digest the evidence names, and shows the same rows; when the
+artifacts have expired the row holds the sum and says so.
 
 Badges for the documentation release:
 

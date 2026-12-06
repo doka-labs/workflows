@@ -305,8 +305,10 @@ const views = {
       tile("Line coverage", percent(release.lines), `${counter(release.lines)} lines`, `coverage.html?release=${tag}`),
       tile("Branch coverage", percent(release.branches), `${counter(release.branches)} branches`,
         `coverage.html?release=${tag}&metric=branch`),
-      tile("Test executions", String(release.tests.passed + release.tests.skipped),
-        `${release.tests.passed} passed, ${release.tests.skipped} skipped, in ${release.tests.projects} test project(s)`,
+      // WHY: The sum of all executions reads as a number of tests; the tile counts the runs, and the page behind it
+      // shows each run with its own numbers.
+      tile("Test runs", String(release.tests.runs),
+        `${release.tests.projects} test project(s), no failed test`,
         `tests.html?release=${tag}`),
       tile("Quality gates", "passed", `${summary.gates.length} gate(s) qualified this release`, `gates.html?release=${tag}`),
     ]));
@@ -578,31 +580,48 @@ const views = {
     if (!summary) {
       page.append(missing(tag));
     } else {
-      // WHY: A project that runs against several databases or targets is counted once per run, so the numbers are
-      // test executions; the qualification adds up the result files of a project the same way.
-      page.append(el("p", { class: "qd-note", text: "Counts are test executions: a test that runs against several targets counts once per run. A release is qualified only when no test failed, so there is no failed column." }));
-      page.append(table(["Test project", "Passed executions", "Skipped executions", "Runs"], summary.tests.map((item) => ({
-        cells: [item.assembly, String(item.passed), String(item.skipped), String(item.results.length)],
-        sort: [item.assembly, item.passed, item.skipped, item.results.length],
-      })), { name: `tests-${tag}` }));
+      // WHY: A project runs once per database engine or target, so a sum over its runs reads as a number of tests
+      // that no run has. Each run gets its own row; evidence written before 0.8.5 holds only the sum, and its
+      // row says so.
+      page.append(el("p", { class: "qd-note", text: "One row per run of a test project. A release is qualified only when no test failed, so there is no failed column." }));
+      // WHY: A run is named by its artifact. The result file is added only where a project has two files in one
+      // artifact, since the file names repeat from run to run and would only widen the table.
+      const runName = (item, entry) => item.results.filter((other) => other.run === entry.run).length > 1
+        ? `${entry.run} (${entry.file})` : entry.run;
+      const rows = summary.tests.flatMap((item) => item.results.every((entry) => "run" in entry)
+        ? item.results.map((entry) => ({
+          cells: [item.assembly, runName(item, entry), String(entry.passed), String(entry.skipped)],
+          sort: [item.assembly, runName(item, entry), entry.passed, entry.skipped],
+        }))
+        : [{
+          cells: [item.assembly, `sum of ${item.results.length} run(s)`, String(item.passed), String(item.skipped)],
+          sort: [item.assembly, "", item.passed, item.skipped],
+        }]);
+      page.append(table(["Test project", "Run", "Passed", "Skipped"], rows, { name: `tests-${tag}`, sort: null }));
       const palette = colors();
-      chart(page, "Passed and skipped test executions per project", {
+      // WHY: One bar per row of the table, so the chart shows the runs and never a sum over them where the runs
+      // are recorded.
+      // WHY: The axis names the run alone; with the project in front the labels leave no room for the bars.
+      const bars = [...rows].reverse();
+      page.append(el("h2", { text: "Passed and skipped tests per run" }));
+      chart(page, "Passed and skipped tests per run", {
         legend: { textStyle: { color: palette.text } },
         grid: { left: 8, right: 24, top: 32, bottom: 8, containLabel: true },
-        xAxis: { type: "value" }, yAxis: { type: "category", data: summary.tests.map((item) => item.assembly) },
+        xAxis: { type: "value" },
+        yAxis: { type: "category", data: bars.map((row) => row.cells[1]) },
         series: [
-          { name: "Passed", type: "bar", stack: "executions", color: palette.high, data: summary.tests.map((item) => item.passed) },
-          { name: "Skipped", type: "bar", stack: "executions", color: palette.none, data: summary.tests.map((item) => item.skipped) },
+          { name: "Passed", type: "bar", stack: "results", color: palette.high, data: bars.map((row) => row.sort[2]) },
+          { name: "Skipped", type: "bar", stack: "results", color: palette.none, data: bars.map((row) => row.sort[3]) },
         ],
         tooltip: { trigger: "axis" },
       });
     }
     const releases = visible(catalog, current);
-    page.append(el("h2", { text: "Test executions per release" }));
-    chart(page, "Test executions per release", {
+    page.append(el("h2", { text: "Test runs per release" }));
+    chart(page, "Test runs per release", {
       grid: { left: 8, right: 24, top: 16, bottom: 8, containLabel: true },
       xAxis: { type: "category", data: releases.map((release) => release.tag) }, yAxis: { type: "value" },
-      series: [{ type: "line", color: colors().line, connectNulls: false, data: releases.map((release) => release.tests ? release.tests.passed + release.tests.skipped : null) }],
+      series: [{ type: "line", color: colors().line, connectNulls: false, data: releases.map((release) => release.tests ? release.tests.runs : null) }],
       tooltip: { trigger: "axis" },
     }, (point) => navigate({ release: releases[point.dataIndex].tag }));
   },

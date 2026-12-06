@@ -62,7 +62,8 @@ def release_entry(entry: dict) -> dict:
         "assemblies": {name: {"lines": metric(value["lines"]), "branches": metric(value["branches"])}
                        for name, value in totals["assemblies"].items()},
         "tests": {"passed": sum(item["passed"] for item in report["tests"]),
-                  "skipped": sum(item["skipped"] for item in report["tests"]), "projects": len(report["tests"])},
+                  "skipped": sum(item["skipped"] for item in report["tests"]), "projects": len(report["tests"]),
+                  "runs": sum(len(item["results"]) for item in report["tests"])},
         "regression": {"baseline": regression["baseline"], "status": regression["status"],
                        "lines": regression["lines"], "branches": regression["branches"]}})
     return row

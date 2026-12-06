@@ -17,6 +17,7 @@ COVERAGE_ASSET = "coverage-evidence.json"
 QUALITY_ASSET = "quality-evidence.json"
 ASSETS = (COVERAGE_ASSET, QUALITY_ASSET)
 FIELDS = {"schemaVersion", "kind", "identity", "coverage", "tests", "gates", "regression"}
+RESULT_FIELDS = {"file", "sha256", "run", "passed", "skipped"}
 REGRESSION_FIELDS = {"baseline", "status", "lines", "branches", "assemblies", "problems", "reason"}
 IDENTITY_FIELDS = {"repository", "repositoryId", "commit", "tree", "workflowRepository", "workflowCommit", "runId",
                    "runAttempt", "releaseVersion", "releaseLine", "qualificationOnly", "qualifiedAt"}
@@ -42,7 +43,11 @@ def build(coverage_document: dict, coverage_sha256: str, *, release_line: str, q
         "coverage": {"asset": COVERAGE_ASSET, "sha256": coverage_sha256,
                      "status": coverage_document["evaluation"]["status"]},
         "tests": [{"assembly": item["assembly"], "project": item["project"], "passed": item["passed"],
-                   "skipped": item["skipped"], "results": [dict(entry) for entry in item["trx"]]}
+                   # WHY: The asset keeps the two fields every released reader accepts; a site build pinned to an
+                   # earlier version reads the evidence of every release and stops at a field it does not know.
+                   # The run and the counts of each file are in the attested qualification.
+                   "skipped": item["skipped"], "results": [{"file": entry["file"], "sha256": entry["sha256"]}
+                                                           for entry in item["trx"]]}
                   for item in tests],
         "gates": [{"name": gate["name"], "kind": gate["kind"]} for gate in gates],
         "regression": regression}
@@ -100,10 +105,24 @@ def check(document) -> None:
                 "A test project entry is invalid or repeated.")
         seen.add(item["assembly"])
         for entry in item["results"]:
-            require(isinstance(entry, dict) and set(entry) == {"file", "sha256"} and isinstance(entry["file"], str)
+            require(isinstance(entry, dict) and set(entry) in ({"file", "sha256"}, RESULT_FIELDS)
+                    and isinstance(entry["file"], str)
                     and "/" not in entry["file"] and isinstance(entry["sha256"], str)
                     and evidence.SHA256.fullmatch(entry["sha256"]) is not None,
                     f"A result file of {item['assembly']} is invalid.")
+            # WHY: Evidence written before 0.8.5 names a result file without its run and counts; it stays valid.
+            require(set(entry) != RESULT_FIELDS
+                    or (isinstance(entry["run"], str) and entry["run"] and "/" not in entry["run"]
+                        and all(type(entry[name]) is int and 0 <= entry[name] <= evidence.MAX_COUNT
+                                for name in ("passed", "skipped"))
+                        and entry["passed"] + entry["skipped"] > 0),
+                    f"A result file of {item['assembly']} has an invalid run or count.")
+
+        counted = [entry for entry in item["results"] if set(entry) == RESULT_FIELDS]
+        require(not counted or (len(counted) == len(item["results"])
+                                and all(sum(entry[name] for entry in counted) == item[name]
+                                        for name in ("passed", "skipped"))),
+                f"The result files of {item['assembly']} do not add up to its counts.")
 
     gates = document["gates"]
     require(isinstance(gates, list) and gates and all(

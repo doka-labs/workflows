@@ -13,6 +13,33 @@ entries stay under Unreleased.
 
 ## [Unreleased]
 
+## [0.9.0] - 2026-12-06
+
+### Changed
+
+- `api-reference.yml` needs `actions: read`. A caller adds the permission to
+  the job that calls it, in the release workflow and in the workflow that
+  builds the site of a released tag again; without it the run does not start.
+- The test page of the quality dashboard shows one row per run of a test
+  project, named by the artifact of the run, instead of one
+  sum over all runs. The sum read as a number of tests that no run has. The
+  overview and the charts count runs instead of executions.
+
+### Added
+
+- The release qualification records for every result file the artifact it
+  comes from and its passed and skipped results in the attested
+  qualification. `quality-evidence.json` keeps its format, so a site build
+  pinned to an earlier version still reads every release.
+- The release qualification downloads the result artifacts itself, each into
+  a directory of its name, so the recorded run is the artifact also when only
+  one artifact matches or an archive holds directories. After a re-run it
+  takes the newest artifact of each name, as before.
+- For a release qualified before, the site build downloads the result files
+  of the release run and counts every file whose digest the evidence names.
+  When the artifacts have expired, the row of the project holds the sum and
+  says so.
+
 ## [0.8.4] - 2026-12-06
 
 ### Fixed

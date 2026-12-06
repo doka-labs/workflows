@@ -223,7 +223,7 @@ class SiteTests(StageTestCase):
         self.assertEqual(("# Tests", "", 1), (text.split("\n")[0], text.split("\n")[1],
                                              len([line for line in text.split("\n")[2:] if line])))
 
-    def test_tests_page_names_executions_and_runs_in_its_static_table(self):
+    def test_tests_page_names_the_run_in_its_static_table(self):
         # Arrange
         self.write()
 
@@ -232,7 +232,45 @@ class SiteTests(StageTestCase):
         headers = re.findall(r"<th>([^<]*)</th>", text)
 
         # Assert
-        self.assertEqual(["Test project", "Passed executions", "Skipped executions", "Runs"], headers)
+        self.assertEqual(["Test project", "Run", "Passed", "Skipped"], headers)
+
+    def test_test_rows_show_every_run_of_a_project_with_its_own_counts(self):
+        # Arrange
+        tests = [{"assembly": "Doka.Example.Tests", "passed": 5, "skipped": 1, "results": [
+            {"file": "integration.trx", "sha256": "1" * 64, "run": "test-results-mysql84", "passed": 3, "skipped": 0},
+            {"file": "integration.trx", "sha256": "2" * 64, "run": "test-results-mariadb118", "passed": 2,
+             "skipped": 1}]}]
+
+        # Act
+        rows = site.test_rows(tests)
+
+        # Assert
+        self.assertEqual([["Doka.Example.Tests", "test-results-mysql84", "3", "0"],
+                          ["Doka.Example.Tests", "test-results-mariadb118", "2", "1"]], rows)
+
+    def test_test_rows_name_the_result_file_where_one_run_holds_two_files_of_a_project(self):
+        # Arrange
+        tests = [{"assembly": "Doka.Example.Tests", "passed": 5, "skipped": 0, "results": [
+            {"file": "first.trx", "sha256": "1" * 64, "run": "test-results", "passed": 3, "skipped": 0},
+            {"file": "second.trx", "sha256": "2" * 64, "run": "test-results", "passed": 2, "skipped": 0}]}]
+
+        # Act
+        rows = site.test_rows(tests)
+
+        # Assert
+        self.assertEqual([["Doka.Example.Tests", "test-results (first.trx)", "3", "0"],
+                          ["Doka.Example.Tests", "test-results (second.trx)", "2", "0"]], rows)
+
+    def test_test_rows_name_a_sum_when_the_runs_are_not_recorded(self):
+        # Arrange
+        tests = [{"assembly": "Doka.Example.Tests", "passed": 5, "skipped": 1, "results": [
+            {"file": "integration.trx", "sha256": "1" * 64}, {"file": "integration.trx", "sha256": "2" * 64}]}]
+
+        # Act
+        rows = site.test_rows(tests)
+
+        # Assert
+        self.assertEqual([["Doka.Example.Tests", "sum of 2 run(s)", "5", "1"]], rows)
 
     def test_badges_show_the_documentation_release(self):
         # Arrange

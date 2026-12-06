@@ -167,6 +167,58 @@ class TestResultTests(unittest.TestCase):
         self.assertEqual([(1, 1, 2), (2, 0, 2)],
                          [(item["passed"], item["skipped"], len(item["trx"])) for item in summary])
 
+    def test_each_result_file_records_its_run_and_its_own_counts(self):
+        # Arrange
+        first = [("Doka.Example.Tests", "Passed", None), ("Doka.Example.FunctionalTests", "Passed", None)]
+        second = [("Doka.Example.Tests", "Passed", None),
+                  ("Doka.Example.FunctionalTests", "NotExecuted", "not on this engine")]
+        with tempfile.TemporaryDirectory() as directory:
+            paths = []
+            for run, results in (("results-engine-a", first), ("results-engine-b", second)):
+                path = Path(directory) / run / "integration.trx"
+                path.parent.mkdir()
+                path.write_text(trx(results, runner=self.runner), encoding="utf-8")
+                paths.append(path)
+
+            # Act
+            summary = qualification.check_tests(paths, PROJECTS, {"Doka.Example.FunctionalTests"},
+                                                root=Path(directory))
+
+        # Assert
+        functional = next(item for item in summary if item["assembly"] == "Doka.Example.FunctionalTests")
+        self.assertEqual([("integration.trx", "results-engine-a", 1, 0), ("integration.trx", "results-engine-b", 0, 1)],
+                         [(entry["file"], entry["run"], entry["passed"], entry["skipped"])
+                          for entry in functional["trx"]])
+
+    def test_run_is_the_artifact_directory_also_for_a_file_in_a_directory_of_the_archive(self):
+        # Arrange
+        results = [("Doka.Example.Tests", "Passed", None), ("Doka.Example.FunctionalTests", "Passed", None)]
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "results-engine-a" / "reports" / "integration.trx"
+            path.parent.mkdir(parents=True)
+            path.write_text(trx(results, runner=self.runner), encoding="utf-8")
+
+            # Act
+            summary = qualification.check_tests([path], PROJECTS, set(), root=Path(directory))
+
+        # Assert
+        self.assertEqual({"results-engine-a"}, {entry["run"] for item in summary for entry in item["trx"]})
+
+    def test_file_directly_in_the_result_directory_belongs_to_the_run_of_that_directory(self):
+        # Arrange
+        results = [("Doka.Example.Tests", "Passed", None), ("Doka.Example.FunctionalTests", "Passed", None)]
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "test-results"
+            root.mkdir()
+            path = root / "unit.trx"
+            path.write_text(trx(results, runner=self.runner), encoding="utf-8")
+
+            # Act
+            summary = qualification.check_tests([path], PROJECTS, set(), root=root)
+
+        # Assert
+        self.assertEqual({"test-results"}, {entry["run"] for item in summary for entry in item["trx"]})
+
     def test_skip_with_reason_in_named_project_passes(self):
         # Arrange
         files = {"unit.trx": [("Doka.Example.Tests", "Passed", None),
