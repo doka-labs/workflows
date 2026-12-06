@@ -1,6 +1,8 @@
 import base64
 import hashlib
 import json
+import math
+import re
 import tempfile
 import unittest
 from pathlib import Path
@@ -221,6 +223,17 @@ class SiteTests(StageTestCase):
         self.assertEqual(("# Tests", "", 1), (text.split("\n")[0], text.split("\n")[1],
                                              len([line for line in text.split("\n")[2:] if line])))
 
+    def test_tests_page_names_executions_and_runs_in_its_static_table(self):
+        # Arrange
+        self.write()
+
+        # Act
+        text = (self.stage / "quality" / "tests.md").read_text(encoding="utf-8")
+        headers = re.findall(r"<th>([^<]*)</th>", text)
+
+        # Assert
+        self.assertEqual(["Test project", "Passed executions", "Skipped executions", "Runs"], headers)
+
     def test_badges_show_the_documentation_release(self):
         # Arrange
         self.write()
@@ -229,7 +242,7 @@ class SiteTests(StageTestCase):
         badge = (self.stage / "quality" / "badges" / "line-coverage.svg").read_text(encoding="utf-8")
 
         # Assert
-        self.assertIn("<title>line coverage of v1.1.0: 79.41%</title>", badge)
+        self.assertIn("<title>Line coverage of v1.1.0: 79.41%</title>", badge)
 
     def test_badge_of_a_release_without_evidence_shows_no_older_value(self):
         # Arrange
@@ -244,13 +257,133 @@ class SiteTests(StageTestCase):
 
     def test_badge_has_no_script_and_no_external_resource(self):
         # Arrange
-        text = site.badge("line coverage", "<b>&", "#000", 'a "title"')
+        text = site.badge("Line coverage", "<b>&", site.NEUTRAL, 'a "title"', "code")
 
         # Act
-        risky = [word for word in ("<script", "href", "<b>", "@import", "url(") if word in text]
+        risky = [word for word in ("<script", "href", "<b>", "@import") if word in text]
+        references = set(re.findall(r"url\(([^)]*)\)", text))
 
         # Assert
-        self.assertEqual([], risky)
+        self.assertEqual(([], {"#l", "#v", "#r"}), (risky, references))
+
+    def test_badges_are_published_with_the_license_of_their_icons(self):
+        # Arrange
+        self.write()
+        badges = self.stage / "quality" / "badges"
+
+        # Act
+        license_text = (badges / site.ICON_LICENSE).read_bytes()
+        notices = [site.ICON_NOTICE in path.read_text(encoding="utf-8") for path in sorted(badges.glob("*.svg"))]
+
+        # Assert
+        self.assertEqual(((site.ICONS / "LICENSE").read_bytes(), [True, True, True]), (license_text, notices))
+
+    def test_badge_is_rounded_with_a_gradient_in_both_halves_and_its_icon(self):
+        # Arrange
+        icon = site.icon_paths("git-branch")
+
+        # Act
+        text = site.badge("Branch coverage", "82.47%", ("#FFD33D", "#DBAB09", site.DARK_TEXT), "title", "git-branch")
+
+        # Assert
+        self.assertEqual((True, True, True, True),
+                         ('rx="3"' in text, 'stop-color="#444D56"' in text and 'stop-color="#24292E"' in text,
+                          'stop-color="#FFD33D"' in text and 'stop-color="#DBAB09"' in text, icon in text))
+
+    def test_badge_reserves_the_measured_text_widths(self):
+        # Arrange
+        label, value = "Line coverage", "93.53%"
+
+        # Act
+        text = site.badge(label, value, site.PASSED, "title", "code")
+
+        # Assert
+        self.assertEqual((1, 1, 'width="163"'),
+                         (text.count(f'fill="#fff" textLength="{site.text_width(label):.2f}">{label}<'),
+                          text.count(f'fill="#24292E" textLength="{site.text_width(value):.2f}">{value}<'),
+                          re.search(r'width="\d+"', text).group(0)))
+
+    def test_text_width_agrees_with_the_width_shields_io_reserves(self):
+        # Arrange
+        text = "coverage"
+
+        # Act
+        width = site.text_width(text)
+
+        # Assert
+        self.assertEqual(51, math.ceil(width))
+
+    def test_text_width_of_an_unmeasured_character_is_the_widest_advance(self):
+        # Arrange
+        text = "\u00e4"
+
+        # Act
+        width = site.text_width(text)
+
+        # Assert
+        self.assertEqual(site.WIDEST, width)
+
+    def test_badge_text_meets_the_contrast_the_steps_are_chosen_for(self):
+        # Arrange
+        def luminance(color):
+            color = color.lstrip("#")
+            color = "".join(2 * character for character in color) if len(color) == 3 else color
+            parts = [int(color[index:index + 2], 16) / 255 for index in (0, 2, 4)]
+            linear = [part / 12.92 if part <= 0.03928 else ((part + 0.055) / 1.055) ** 2.4 for part in parts]
+            return 0.2126 * linear[0] + 0.7152 * linear[1] + 0.0722 * linear[2]
+
+        def contrast(first, second):
+            lighter, darker = sorted((luminance(first), luminance(second)), reverse=True)
+            return (lighter + 0.05) / (darker + 0.05)
+
+        # Act
+        ratios = [min(contrast(top, text), contrast(bottom, text)) for _, (top, bottom, text) in site.BADGE_COLORS]
+
+        # Assert
+        self.assertEqual([True, True, False, False], [ratio >= 4.5 for ratio in ratios])
+        self.assertEqual(["4.68", "6.87", "2.47", "3.73"], [f"{ratio:.2f}" for ratio in ratios])
+
+    def test_no_measurement_and_a_low_step_have_white_text_with_a_dark_shadow(self):
+        # Arrange
+        tones = site.NEUTRAL
+
+        # Act
+        text = site.badge("Line coverage", "n/a", tones, "title", "code")
+
+        # Assert
+        self.assertEqual((1, 2), (text.count(f'fill="#fff" textLength="{site.text_width("n/a"):.2f}">n/a<'),
+                                  text.count('fill="#010101" fill-opacity=".3"')))
+
+    def test_badge_color_follows_the_percentage_steps(self):
+        # Arrange
+        cases = {95.0: ("#34D058", "#24292E"), 90.0: ("#34D058", "#24292E"), 89.99: ("#FFD33D", "#24292E"),
+                 75.0: ("#FFD33D", "#24292E"), 74.99: ("#FB8532", "#fff"), 50.0: ("#FB8532", "#fff"),
+                 49.99: ("#EA4A5A", "#fff"), 0.0: ("#EA4A5A", "#fff")}
+
+        # Act
+        tones = {}
+        for percent in cases:
+            metric = {"percent": percent, "covered": 1, "total": 1}
+            catalog = {"documentationTag": "v1.0.0",
+                       "releases": [{"tag": "v1.0.0", "evidence": "available", "lines": metric, "branches": metric}]}
+            badge = site.badges(catalog)["line-coverage.svg"]
+            tones[percent] = (re.search(r'id="v".*?stop-color="(#[0-9A-F]{6})"', badge).group(1),
+                              re.findall(r'y="14" fill="(#[0-9A-Fa-f]+)"', badge)[1])
+
+        # Assert
+        self.assertEqual(cases, tones)
+
+    def test_badges_have_capitalized_labels_and_lower_case_file_names(self):
+        # Arrange
+        self.write()
+
+        # Act
+        labels = {path.name: re.search(r">([A-Z][a-z]+ [a-z]+)</text>", path.read_text(encoding="utf-8")).group(1)
+                  for path in sorted((self.stage / "quality" / "badges").glob("*.svg"))}
+
+        # Assert
+        self.assertEqual({"branch-coverage.svg": "Branch coverage", "line-coverage.svg": "Line coverage",
+                          "quality-gate.svg": "Quality gate"}, labels)
 
 
 class VendorTests(unittest.TestCase):
@@ -264,6 +397,19 @@ class VendorTests(unittest.TestCase):
 
         # Assert
         self.assertEqual({name: entry["sha256"] for name, entry in lock["files"].items()}, digests)
+
+    def test_vendored_icons_are_the_reviewed_files_with_their_license(self):
+        # Arrange
+        lock = json.loads((site.ICONS / "octicons.lock.json").read_text(encoding="utf-8"))
+
+        # Act
+        digests = {name: hashlib.sha256((site.ICONS / name).read_bytes()).hexdigest() for name in lock["files"]}
+        present = sorted(path.name for path in site.ICONS.iterdir())
+
+        # Assert
+        self.assertEqual(({name: entry["sha256"] for name, entry in lock["files"].items()},
+                          ["LICENSE", "code-16.svg", "git-branch-16.svg", "octicons.lock.json",
+                           "shield-check-16.svg"]), (digests, present))
 
 
 class VerifySiteTests(StageTestCase):
@@ -312,6 +458,31 @@ class VerifySiteTests(StageTestCase):
 
         # Assert
         self.assertEqual("echarts.min.js differs from the reviewed ECharts 6.1.0 file.", str(raised.exception))
+
+    def test_site_without_the_license_of_the_badge_icons_fails(self):
+        # Arrange
+        directory = self.built()
+        (directory / "quality" / "badges" / site.ICON_LICENSE).unlink()
+
+        # Act
+        with self.assertRaises(projection.ProjectionError) as raised:
+            command.verify_site(directory)
+
+        # Assert
+        self.assertEqual(f"The built site lacks: quality/badges/{site.ICON_LICENSE}.", str(raised.exception))
+
+    def test_site_with_a_changed_license_of_the_badge_icons_fails(self):
+        # Arrange
+        directory = self.built()
+        (directory / "quality" / "badges" / site.ICON_LICENSE).write_text("MIT", encoding="utf-8")
+
+        # Act
+        with self.assertRaises(projection.ProjectionError) as raised:
+            command.verify_site(directory)
+
+        # Assert
+        self.assertEqual(f"{site.ICON_LICENSE} differs from the license of the vendored icons.",
+                         str(raised.exception))
 
 
 class ReleaseApi:

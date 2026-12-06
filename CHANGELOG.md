@@ -13,6 +13,30 @@ entries stay under Unreleased.
 
 ## [Unreleased]
 
+## [0.8.4] - 2026-12-06
+
+### Fixed
+
+- The release qualification no longer rejects a test ID that occurs twice.
+  Under VSTest the ID of a test follows from its name, so a project that runs
+  the same tests against several database engines, or a theory whose rows are
+  not enumerated at discovery, failed the qualification with correct results.
+  A result counted twice is now recognized by the file: the qualification
+  rejects two result files with the same content.
+
+### Changed
+
+- The quality badges have the form of the workflow status badge of GitHub:
+  rounded corners, a vertical gradient in both halves, a text shadow and an
+  icon in front of the label. The labels start with a capital letter
+  ("Line coverage", "Branch coverage", "Quality gate"). The step from 75 to
+  90 percent is yellow instead of yellow-green, and the value has dark text
+  on green and yellow and white text on orange and red. File names and the
+  steps 90, 75 and 50 are unchanged.
+- The test table of the quality dashboard names its columns "Passed
+  executions", "Skipped executions" and "Runs" instead of "Passed", "Skipped"
+  and "Result files", because the numbers add up every run of a project.
+
 ## [0.8.3] - 2026-12-06
 
 ### Changed

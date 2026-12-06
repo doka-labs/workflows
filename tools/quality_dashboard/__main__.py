@@ -153,7 +153,7 @@ def verify_site(directory: Path) -> str:
     required += [quality / "assets" / name for name in ("dashboard.js", "quality.css", "vendor/echarts.min.js",
                                                         "vendor/LICENSE", "vendor/NOTICE")]
     required += [quality / "badges" / name for name in ("line-coverage.svg", "branch-coverage.svg",
-                                                        "quality-gate.svg")]
+                                                        "quality-gate.svg", site.ICON_LICENSE)]
     for release in data["releases"]:
         if release["evidence"] == "available":
             summary = quality / "data" / "releases" / f"{release['tag']}.json"
@@ -175,6 +175,10 @@ def verify_site(directory: Path) -> str:
         # with the reviewed one, so a changed copy is never published.
         if hashlib.sha256((quality / "assets" / "vendor" / name).read_bytes()).hexdigest() != expected["sha256"]:
             raise projection.ProjectionError(f"{name} differs from the reviewed ECharts {lock['version']} file.")
+
+    # WHY: The badges contain icons under the MIT license, which requires its notice with every copy.
+    if (quality / "badges" / site.ICON_LICENSE).read_bytes() != (site.ICONS / "LICENSE").read_bytes():
+        raise projection.ProjectionError(f"{site.ICON_LICENSE} differs from the license of the vendored icons.")
 
     size = sum(path.stat().st_size for path in directory.rglob("*") if path.is_file())
     if size > MAX_SITE_BYTES:

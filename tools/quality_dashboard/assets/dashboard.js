@@ -581,7 +581,7 @@ const views = {
       // WHY: A project that runs against several databases or targets is counted once per run, so the numbers are
       // test executions; the qualification adds up the result files of a project the same way.
       page.append(el("p", { class: "qd-note", text: "Counts are test executions: a test that runs against several targets counts once per run. A release is qualified only when no test failed, so there is no failed column." }));
-      page.append(table(["Test project", "Passed", "Skipped", "Result files"], summary.tests.map((item) => ({
+      page.append(table(["Test project", "Passed executions", "Skipped executions", "Runs"], summary.tests.map((item) => ({
         cells: [item.assembly, String(item.passed), String(item.skipped), String(item.results.length)],
         sort: [item.assembly, item.passed, item.skipped, item.results.length],
       })), { name: `tests-${tag}` }));
