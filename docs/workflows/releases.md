@@ -248,7 +248,7 @@ jobs:
     permissions:
       contents: read
       attestations: read
-      actions: read
+      actions: write
       pages: write
       id-token: write
     uses: doka-labs/workflows/.github/workflows/api-reference.yml@<commit-sha> # v<version>
@@ -344,15 +344,24 @@ green and yellow with dark text, orange and red with white text.
 The release that owns the site is the highest stable one. When another
 release is published (a maintenance release, or a pre-release after a stable
 release) and the owner has a dashboard, the workflow also builds the owner's
-site again, so its history shows the new release. The owner's site is built
-in the configuration its attested qualification records for its packages;
-`pack-configuration` applies to the released tag, and to an owner qualified
-before 0.6.0. Each build decides from the current release list whether its
+site again, so its history shows the new release. Each site is built in the
+configuration the attested qualification of its release records for its
+packages; `pack-configuration` applies to a release qualified before 0.6.0
+and to one the release list does not hold yet. Each build decides from the current release list whether its
 tag is deployed. If a release is published
 between the build and the deployment, the deployment stops and the run fails;
 run the job again to build from the current releases. The caller grants
-`attestations: read` and `actions: read` in addition to the Pages
+`attestations: read` and `actions: write` in addition to the Pages
 permissions.
+
+Only a run on the default branch deploys. A release run on another branch,
+such as a maintenance line, builds its own tag, so a broken document still
+fails it, and then starts the workflow named by `site-workflow` (default
+`api-reference.yml`, as `examples/api-reference.yml`) on the default branch
+with the released tag. That run builds the tag and the owner of the site with
+the version of these workflows the default branch pins, and deploys. Starting
+it is what `actions: write` is for; the release run ends when the start is
+accepted and does not wait for the deployment.
 
 The test page shows one row per run of a test project, for example one per
 database engine, named by the artifact of the run. Since
@@ -425,5 +434,5 @@ again while holding the shared Pages deployment lock, and the build checks out
 `refs/tags/<tag>`, never a branch of the same name. Use a Linux x64 runner for
 the pinned DocFX archive.
 Set the repository's Pages source to GitHub Actions before the first release.
-The `github-pages` environment deploys only from the branches it allows, so
-it allows every release line whose release can replace the site.
+The `github-pages` environment deploys only from the branches it allows; it
+allows the default branch, and no maintenance branch needs to be added.

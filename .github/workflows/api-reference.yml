@@ -8,7 +8,9 @@ name: API Reference
 # site is kept. A repository with a quality dashboard gets it as part of the
 # same site, built from the evidence of all its releases; a release that does
 # not replace the site then rebuilds the site of the release that owns it, so
-# the history gains the new release.
+# the history gains the new release. Only a run on the default branch deploys;
+# a run on another branch, such as a maintenance line, builds its tag and starts
+# the caller's site workflow on the default branch, which deploys.
 
 on:
   workflow_call:
@@ -18,9 +20,17 @@ on:
         type: string
         required: true
       pack-configuration:
-        description: MSBuild configuration in which the packages were packed.
+        description: >-
+          MSBuild configuration in which the packages were packed. It applies to a tag whose attested qualification
+          records none; a published tag is built in the configuration its qualification records.
         type: string
         default: Release
+      site-workflow:
+        description: >-
+          File name of the caller's workflow that builds the site of a released tag again, with a workflow_dispatch
+          input "tag". A run on another branch than the default branch starts it on the default branch.
+        type: string
+        default: api-reference.yml
       runs-on:
         description: Linux x64 runner label for the DocFX build and the Pages deploy job.
         type: string
@@ -45,6 +55,8 @@ jobs:
     timeout-minutes: 5
     outputs:
       builds: ${{ steps.plan.outputs.builds }}
+      handoff: ${{ steps.plan.outputs.handoff }}
+      default-branch: ${{ steps.plan.outputs.default-branch }}
 
     steps:
       # WHY: The build jobs need a Linux x64 runner for the pinned DocFX archive; an unsupported label fails here,
@@ -66,10 +78,16 @@ jobs:
 
       # WHY: The release that owns the site is the highest stable one. When another release is published and that
       # owner has a quality dashboard, the owner's site is built again so its history shows the new release; the
-      # released tag is still built, so a broken document fails the run. The owner's site is built with the
-      # configuration its own packages were packed in, which its attested qualification records: the
-      # pack-configuration input is the released tag's, and a project can select its package ID by configuration.
+      # released tag is still built, so a broken document fails the run. Each site is built with the
+      # configuration its own packages were packed in, which the attested qualification of its release records: a
+      # run that builds a tag again, such as the one a maintenance line starts, has only the default of the
+      # pack-configuration input, and a project can select its package ID by configuration.
       # https://learn.microsoft.com/visualstudio/msbuild/msbuild-conditions
+      # WHY: The github-pages environment admits deployments from the default branch only, so the run of a
+      # maintenance line cannot deploy: 'Branch "maintenance/10.x" is not allowed to deploy to github-pages due to
+      # environment protection rules.' ended run 47719779512 of Doka.EntityFrameworkCore.MySql red after its
+      # release was published. Such a run builds its own tag and hands over.
+      # https://docs.github.com/en/actions/reference/workflows-and-actions/deployments-and-environments#deployment-branches-and-tags
       - name: Name the tags to build
         id: plan
         working-directory: .workflows
@@ -80,7 +98,7 @@ jobs:
         run: |
           [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]] || { echo "::error::tag must be v<version>"; exit 1; }
           python3 -E -s -m tools.quality_dashboard plan --repository "$GITHUB_REPOSITORY" --tag "$TAG" \
-            --pack-configuration "$PACK_CONFIGURATION"
+            --pack-configuration "$PACK_CONFIGURATION" --ref "$GITHUB_REF"
 
   build:
     name: Build ${{ matrix.tag }}
@@ -207,7 +225,7 @@ jobs:
       # and the helper that gh configures reads GH_TOKEN when Git fetches (as in change-scope.yml).
       # https://cli.github.com/manual/gh_auth_setup-git
       - name: Add the quality dashboard
-        if: steps.decide.outputs.deploy == 'true'
+        if: steps.decide.outputs.deploy == 'true' && needs.plan.outputs.handoff != 'true'
         id: dashboard
         working-directory: .workflows
         env:
@@ -253,7 +271,7 @@ jobs:
       # https://github.com/actions/deploy-pages/blob/368f82528645a54fb793d4d04e342629a3f51346/src/internal/api-client.js#L72-L82
       # https://github.com/actions/upload-artifact/blob/main/README.md
       - name: Name the site artifact
-        if: steps.decide.outputs.deploy == 'true'
+        if: steps.decide.outputs.deploy == 'true' && needs.plan.outputs.handoff != 'true'
         id: artifact
         env:
           ATTEMPT: ${{ github.run_attempt }}
@@ -261,16 +279,45 @@ jobs:
         run: echo "name=github-pages-$ATTEMPT-$ROLE" >> "$GITHUB_OUTPUT"
 
       - name: Upload the site
-        if: steps.decide.outputs.deploy == 'true'
+        if: steps.decide.outputs.deploy == 'true' && needs.plan.outputs.handoff != 'true'
         uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5.0.0
         with:
           name: ${{ steps.artifact.outputs.name }}
           path: repository/.docfx/_site
 
+  # WHY: The run on the default branch reads the release list again and builds the released tag and the owner of
+  # the site with the tools that branch pins, so one line's older pin never builds the shared site. The token of
+  # a run can start it: "events triggered by the GITHUB_TOKEN will not create a new workflow run, with the
+  # following exceptions: workflow_dispatch and repository_dispatch events always create workflow runs."
+  # https://docs.github.com/en/actions/concepts/security/github_token
+  handoff:
+    name: Hand over to the default branch
+    needs: [plan, build]
+    if: needs.plan.outputs.handoff == 'true'
+    # WHY: Starting a workflow run needs actions write.
+    # https://docs.github.com/en/rest/actions/workflows#create-a-workflow-dispatch-event
+    permissions:
+      actions: write
+    runs-on: ${{ inputs.runs-on }}
+    timeout-minutes: 5
+
+    steps:
+      - name: Start the site workflow on the default branch
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag }}
+          SITE_WORKFLOW: ${{ inputs.site-workflow }}
+          DEFAULT_BRANCH: ${{ needs.plan.outputs.default-branch }}
+        run: |
+          gh workflow run "$SITE_WORKFLOW" --repo "$GITHUB_REPOSITORY" --ref "$DEFAULT_BRANCH" --field "tag=$TAG"
+          echo "Started $SITE_WORKFLOW on $DEFAULT_BRANCH for $TAG; that run deploys the site."
+
   deploy:
     name: Deploy
-    needs: build
-    if: needs.build.outputs.released-artifact != '' || needs.build.outputs.owner-artifact != ''
+    needs: [plan, build]
+    if: >-
+      needs.plan.outputs.handoff != 'true'
+      && (needs.build.outputs.released-artifact != '' || needs.build.outputs.owner-artifact != '')
     # WHY: Deploying to Pages needs pages write and an OIDC token, in the github-pages environment. Contents read
     # lets the job check out the pinned site tools and read the release list before deploying.
     # https://docs.github.com/en/pages/getting-started-with-github-pages/using-custom-workflows-with-github-pages

@@ -6,6 +6,7 @@ import re
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from tools.quality_dashboard import __main__ as command
 from tools.quality_dashboard import fixture, projection, site
@@ -526,6 +527,7 @@ class VerifySiteTests(StageTestCase):
 class ReleaseApi:
     def __init__(self, releases, settings=None):
         self.releases, self.settings, self.assets, self.routes = releases, settings, {}, []
+        self.repository = {"default_branch": "main"}
 
     def request(self, route, *arguments, **options):
         self.routes.append(route)
@@ -538,6 +540,9 @@ class ReleaseApi:
 
         if "/assets" in route:
             return self.assets.get(route.split("/releases/")[1].split("/")[0], [])
+
+        if route == "repos/doka-labs/Example":
+            return self.repository
 
         return self.releases if route.endswith("page=1") else []
 
@@ -623,8 +628,6 @@ class RepositorySettingsTests(unittest.TestCase):
 
     def test_build_takes_the_settings_from_the_default_branch_and_not_from_the_checkout(self):
         # Arrange
-        from unittest import mock
-
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
         root = Path(directory.name)
@@ -652,10 +655,32 @@ class PlanTests(unittest.TestCase):
         api = ReleaseApi([release("v1.0.0"), release("v1.1.0", 2)], ENABLED)
 
         # Act
-        builds = self.plan(api, "v1.1.0")
+        builds = self.plan(api, "v1.1.0", Owner(configurations=()))
 
         # Assert
         self.assertEqual([{"tag": "v1.1.0", "configuration": "Release", "role": "released"}], builds)
+
+    def test_published_tag_is_built_in_its_recorded_configuration_not_in_the_callers(self):
+        # Arrange
+        api = ReleaseApi([release("v1.0.0"), release("v1.1.0", 2)], ENABLED)
+
+        # Act
+        builds = self.plan(api, "v1.1.0", Owner(configurations=("Shipping",)))
+
+        # Assert
+        self.assertEqual([{"tag": "v1.1.0", "configuration": "Shipping", "role": "released"}], builds)
+
+    def test_published_tag_packed_in_several_configurations_fails(self):
+        # Arrange
+        api = ReleaseApi([release("v1.0.0"), release("v1.1.0", 2)], ENABLED)
+
+        # Act
+        with self.assertRaises(command.catalog.CatalogError) as raised:
+            self.plan(api, "v1.1.0", Owner(configurations=("Release", "Shipping")))
+
+        # Assert
+        self.assertEqual("v1.1.0 packed its packages in several configurations: Release, Shipping.",
+                         str(raised.exception))
 
     def test_maintenance_release_also_builds_the_owner_in_the_owners_recorded_configuration(self):
         # Arrange
@@ -740,6 +765,104 @@ class PlanTests(unittest.TestCase):
 
         # Assert
         self.assertEqual("v2.0.0", builds[0]["tag"])
+
+    def test_run_that_does_not_deploy_builds_only_its_own_tag(self):
+        # Arrange
+        api = ReleaseApi([release("v1.0.1"), release("v2.0.0", 2)], ENABLED)
+
+        # Act
+        builds = command.plan(api, "doka-labs/Example", "v1.0.1", "Release", deploys=False)
+
+        # Assert
+        self.assertEqual([{"tag": "v1.0.1", "configuration": "Release", "role": "released"}], builds)
+
+    def test_run_that_does_not_deploy_builds_its_tag_in_the_recorded_configuration(self):
+        # Arrange
+        api = ReleaseApi([release("v2.0.0"), release("v1.0.1", 2)], ENABLED)
+        owner = Owner(configurations=("Shipping",))
+        api.assets["2"] = [{"id": 5, "name": "candidate.json", "size": 1}]
+
+        # Act
+        builds = command.plan(api, "doka-labs/Example", "v1.0.1", "Release", verify=owner.verify,
+                              download=owner.download, deploys=False)
+
+        # Assert
+        self.assertEqual([{"tag": "v1.0.1", "configuration": "Shipping", "role": "released"}], builds)
+
+
+class PlanCommandTests(unittest.TestCase):
+    def run_plan(self, api, tag, *reference):
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / "output"
+            with mock.patch.object(command, "GitHub", return_value=api), \
+                    mock.patch.dict("os.environ", {"GITHUB_OUTPUT": str(output)}, clear=True):
+                code = command.main(["plan", "--repository", "doka-labs/Example", "--tag", tag,
+                                     "--pack-configuration", "Release", *reference])
+
+            return code, dict(line.split("=", 1) for line in output.read_text(encoding="utf-8").splitlines())
+
+    def test_run_on_a_maintenance_branch_hands_the_deployment_over(self):
+        # Arrange
+        api = ReleaseApi([release("v1.0.1"), release("v2.0.0", 2)], ENABLED)
+
+        # Act
+        code, outputs = self.run_plan(api, "v1.0.1", "--ref", "refs/heads/maintenance/1.x")
+
+        # Assert
+        self.assertEqual((0, "true", "main", [{"tag": "v1.0.1", "configuration": "Release", "role": "released"}]),
+                         (code, outputs["handoff"], outputs["default-branch"], json.loads(outputs["builds"])))
+
+    def test_run_on_the_default_branch_deploys_itself(self):
+        # Arrange
+        api = ReleaseApi([release("v1.0.0")], ENABLED)
+
+        # Act
+        code, outputs = self.run_plan(api, "v1.0.0", "--ref", "refs/heads/main")
+
+        # Assert
+        self.assertEqual((0, "false", "main"), (code, outputs["handoff"], outputs["default-branch"]))
+
+    def test_run_on_a_branch_named_like_the_default_branch_suffix_hands_over(self):
+        # Arrange
+        api = ReleaseApi([release("v1.0.0")], ENABLED)
+
+        # Act
+        code, outputs = self.run_plan(api, "v1.0.0", "--ref", "refs/heads/feature/main")
+
+        # Assert
+        self.assertEqual((0, "true"), (code, outputs["handoff"]))
+
+    def test_tag_ref_named_like_the_default_branch_hands_over(self):
+        # Arrange
+        api = ReleaseApi([release("v1.0.0")], ENABLED)
+
+        # Act
+        code, outputs = self.run_plan(api, "v1.0.0", "--ref", "refs/tags/main")
+
+        # Assert
+        self.assertEqual((0, "true"), (code, outputs["handoff"]))
+
+    def test_plan_without_a_ref_deploys_as_before(self):
+        # Arrange
+        api = ReleaseApi([release("v1.0.0")], ENABLED)
+
+        # Act
+        code, outputs = self.run_plan(api, "v1.0.0")
+
+        # Assert
+        self.assertEqual((0, "false"), (code, outputs["handoff"]))
+
+    def test_unreadable_default_branch_fails_the_plan(self):
+        # Arrange
+        api = ReleaseApi([release("v1.0.0")], ENABLED)
+        api.repository = {}
+
+        # Act
+        with self.assertRaises(command.catalog.CatalogError) as raised:
+            command.default_branch(api, "doka-labs/Example")
+
+        # Assert
+        self.assertEqual("Cannot read the default branch of the repository.", str(raised.exception))
 
 
 class FingerprintTests(unittest.TestCase):
