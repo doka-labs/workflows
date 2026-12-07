@@ -13,6 +13,31 @@ entries stay under Unreleased.
 
 ## [Unreleased]
 
+## [0.10.0] - 2026-12-07
+
+### Changed
+
+- `api-reference.yml` needs `actions: write` instead of `actions: read`. A
+  caller changes the permission of the job that calls it, in the release
+  workflow and in the workflow that builds the site of a released tag again;
+  without it the run does not start.
+- `api-reference.yml` deploys only in a run on the default branch. A run on
+  another branch builds its tag and starts the caller's site workflow on the
+  default branch; the new input `site-workflow` names that file and defaults
+  to `api-reference.yml`. A repository with a maintenance line needs that
+  workflow on its default branch, as `examples/api-reference.yml`.
+- `api-reference.yml` builds a published tag in the configuration its
+  attested qualification records, also when the tag is the released one;
+  `pack-configuration` applies only where none is recorded. A run that builds
+  a tag again therefore no longer depends on the default of its caller.
+
+### Fixed
+
+- The release run of a maintenance line no longer ends with a failed
+  `api-reference / Deploy` after the release is published. The `github-pages`
+  environment admits the default branch only, and the run tried to deploy the
+  rebuilt site of the highest stable release from its own branch.
+
 ## [0.9.0] - 2026-12-06
 
 ### Changed

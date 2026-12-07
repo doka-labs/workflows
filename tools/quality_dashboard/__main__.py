@@ -100,8 +100,18 @@ def repository_settings(api, repository: str) -> dict:
     return config.parse(base64.b64decode(response["content"]))
 
 
+def default_branch(api, repository: str) -> str:
+    """Return the name of the repository's default branch."""
+    response = api.request(f"repos/{repository}")
+    name = response.get("default_branch") if isinstance(response, dict) else None
+    if not isinstance(name, str) or not name:
+        raise catalog.CatalogError("Cannot read the default branch of the repository.")
+
+    return name
+
+
 def plan(api, repository: str, tag: str, configuration: str, *, verify=attestation.verify,
-         download=publication.asset_bytes) -> list[dict]:
+         download=publication.asset_bytes, deploys: bool = True) -> list[dict]:
     """Return the builds of a release run: the released tag and, for a dashboard, the tag that owns the site."""
     releases = []
     for page in range(1, 101):
@@ -113,7 +123,19 @@ def plan(api, repository: str, tag: str, configuration: str, *, verify=attestati
         if len(entries) < 100:
             break
 
-    builds = [{"tag": tag, "configuration": configuration, "role": "released"}]
+    # WHY: A run that builds a published tag again, started by hand or by the handover of a maintenance line,
+    # knows only the tag; its pack-configuration input is the default of the caller. The qualification of the
+    # release records the configuration its packages were packed in, and a project can select its package ID or
+    # its public API by configuration, so the recorded one is used wherever it exists. The input applies to a
+    # release that the listing does not hold yet and to one qualified before 0.6.0.
+    # https://learn.microsoft.com/visualstudio/msbuild/msbuild-conditions
+    released = recorded_configuration(api, repository, tag, verify=verify, download=download)
+    builds = [{"tag": tag, "configuration": released or configuration, "role": "released"}]
+    # WHY: A run that does not deploy still builds its own tag, so a broken document fails it. The site of the
+    # owner is built by the run on the default branch that this run starts, with the tools that branch pins.
+    if not deploys:
+        return builds
+
     # WHY: The owner is named by the rule that decides the deployment (should_deploy). The plan only adds its
     # build; whether a tag is deployed is decided in that tag's own build from the release list at that time.
     owners = [found for found in (reference.released_version(item) for item in releases)
@@ -204,6 +226,8 @@ def main(argv: list[str] | None = None) -> int:
     planned.add_argument("--tag", required=True, help="Released tag v<version>.")
     planned.add_argument("--pack-configuration", required=True,
                          help="MSBuild configuration in which the released tag's packages were packed.")
+    planned.add_argument("--ref", help="Git ref of the run, refs/heads/<branch>. A run on another branch than the "
+                                       "default branch builds its tag and hands the deployment over.")
     print_fingerprint = commands.add_parser("fingerprint", help="Print the digest of the published releases.")
     print_fingerprint.add_argument("--repository", required=True)
     print_fingerprint.add_argument("--expect", help="Fail unless the digest equals this one.")
@@ -233,9 +257,19 @@ def main(argv: list[str] | None = None) -> int:
             return 0
 
         if args.command == "plan":
-            builds = plan(GitHub(), args.repository, args.tag, args.pack_configuration)
+            api = GitHub()
+            # WHY: The github-pages environment admits the default branch only, so a run on a maintenance branch
+            # cannot deploy. It hands over to a run on the default branch instead of failing after the release.
+            branch = default_branch(api, args.repository)
+            deploys = args.ref is None or args.ref == f"refs/heads/{branch}"
+            builds = plan(api, args.repository, args.tag, args.pack_configuration, deploys=deploys)
             _output("builds", json.dumps(builds))
+            _output("handoff", "false" if deploys else "true")
+            _output("default-branch", branch)
             print("Build " + ", ".join(f"{item['tag']} ({item['configuration']})" for item in builds) + ".")
+            if not deploys:
+                print(f"{args.ref} does not deploy the site; the run on {branch} does.")
+
             return 0
 
         if args.command == "preview":

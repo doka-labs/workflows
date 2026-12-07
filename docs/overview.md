@@ -469,7 +469,8 @@ flowchart TB
     w3["publish job of the product's release workflow<br/>calls actions/release-publish<br/>+ actions: read, id-token, attestations,<br/>environment approval, secret NUGET_USER"]
   end
   subgraph pages["deploys GitHub Pages"]
-    g1["api-reference / Deploy<br/>pages: write, id-token: write,<br/>environment github-pages"]
+    g1["api-reference / Deploy<br/>pages: write, id-token: write,<br/>environment github-pages,<br/>default branch only"]
+    g2["api-reference / Hand over to the default branch<br/>actions: write,<br/>on every other branch"]
   end
   w3 --> nuget["nuget.org Trusted Publishing:<br/>OIDC token -> short-lived API key"]
 ```
