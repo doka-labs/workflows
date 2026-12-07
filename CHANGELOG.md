@@ -13,6 +13,8 @@ entries stay under Unreleased.
 
 ## [Unreleased]
 
+## [0.10.0] - 2026-12-07
+
 ### Changed
 
 - `api-reference.yml` needs `actions: write` instead of `actions: read`. A
@@ -24,7 +26,6 @@ entries stay under Unreleased.
   default branch; the new input `site-workflow` names that file and defaults
   to `api-reference.yml`. A repository with a maintenance line needs that
   workflow on its default branch, as `examples/api-reference.yml`.
-
 - `api-reference.yml` builds a published tag in the configuration its
   attested qualification records, also when the tag is the released one;
   `pack-configuration` applies only where none is recorded. A run that builds
