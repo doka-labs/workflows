@@ -1,10 +1,12 @@
 import json
+import os
 import shutil
 import subprocess
 import tempfile
 import unittest
 import zipfile
 from pathlib import Path
+from unittest import mock
 
 from tools.release_publication import consumers, packages
 
@@ -25,6 +27,17 @@ def pack(directory, name, extra=""):
         raise AssertionError(result.stdout + result.stderr)
 
 
+def sdk_packs_only(target):
+    """Link the installed targeting packs of the SDK's own major version into a new pack root."""
+    major = json.loads((ROOT / "global.json").read_text(encoding="utf-8"))["sdk"]["version"].split(".")[0]
+    installed = Path(shutil.which("dotnet")).resolve().parent / "packs"
+    for version in installed.glob(f"*/{major}.*"):
+        (target / version.parent.name).mkdir(parents=True, exist_ok=True)
+        (target / version.parent.name / version.name).symlink_to(version, target_is_directory=True)
+
+    return target
+
+
 class RestoreTests(unittest.TestCase):
     """Restores real consumers of freshly packed packages from a local candidate feed."""
 
@@ -43,15 +56,15 @@ class RestoreTests(unittest.TestCase):
     def tearDownClass(cls):
         cls.directory.cleanup()
 
-    def restore(self, name, feed_archives):
+    def restore(self, name, feed_archives, frameworks=("net10.0",)):
         work = Path(tempfile.mkdtemp(dir=self.work))
         feed = work / "feed"
         feed.mkdir()
         for archive in feed_archives.values():
             shutil.copyfile(archive, feed / archive.name)
 
-        consumer = consumers.restore_consumer(work / "run", name, "1.2.3", ["net10.0"], ROOT / "global.json", feed,
-                                              list(self.archives), work / "restore.log")
+        consumer = consumers.restore_consumer(work / "run", name, "1.2.3", list(frameworks), ROOT / "global.json",
+                                              feed, list(self.archives), work / "restore.log")
         return work, json.loads((consumer / "obj/project.assets.json").read_text(encoding="utf-8"))
 
     def test_consumer_resolves_the_candidate_closure(self):
@@ -63,6 +76,24 @@ class RestoreTests(unittest.TestCase):
         resolved = consumers.closure(assets, name, "1.2.3", ["net10.0"])
 
         # Assert
+        self.assertEqual({("probe.core", "1.2.3"), ("probe.ext", "1.2.3")}, resolved)
+
+    def test_consumer_without_installed_targeting_packs_downloads_nothing(self):
+        # Arrange
+        packs = sdk_packs_only(self.work / "sdk-packs")
+
+        # Act
+        # WHY: A targeting pack root with only the packs of the SDK's own major stands in for a runner whose SDK 11
+        # ships no net10.0 pack, as on GitHub; restore then plans the missing packs as package downloads.
+        with mock.patch.dict(os.environ, {"NetCoreTargetingPackRoot": str(packs)}):
+            _, assets = self.restore("Probe.Ext", self.archives, ("net10.0", "net11.0"))
+
+        resolved = consumers.closure(assets, "Probe.Ext", "1.2.3", ["net10.0", "net11.0"])
+
+        # Assert
+        self.assertEqual({"net10.0": [], "net11.0": []},
+                         {name: framework.get("downloadDependencies", [])
+                          for name, framework in assets["project"]["frameworks"].items()})
         self.assertEqual({("probe.core", "1.2.3"), ("probe.ext", "1.2.3")}, resolved)
 
     def test_restored_candidate_bytes_match(self):
@@ -161,6 +192,30 @@ class ClosureTests(unittest.TestCase):
         # Assert
         self.assertIn("project references", str(raised.exception))
 
+    def test_download_dependency_fails(self):
+        # Arrange
+        value = assets(["Doka.Core/1.2.3"])
+        value["project"]["frameworks"]["net10.0"]["downloadDependencies"] = [
+            {"name": "Microsoft.NETCore.App.Ref", "version": "[10.0.16, 10.0.16]"}]
+
+        # Act
+        with self.assertRaises(consumers.ConsumerError) as raised:
+            consumers.closure(value, "Doka.Core", "1.2.3", ["net10.0"])
+
+        # Assert
+        self.assertIn("net10.0 downloads Microsoft.NETCore.App.Ref [10.0.16, 10.0.16]", str(raised.exception))
+
+    def test_empty_download_dependencies_pass(self):
+        # Arrange
+        value = assets(["Doka.Core/1.2.3"])
+        value["project"]["frameworks"]["net10.0"]["downloadDependencies"] = []
+
+        # Act
+        resolved = consumers.closure(value, "Doka.Core", "1.2.3", ["net10.0"])
+
+        # Assert
+        self.assertEqual({("doka.core", "1.2.3")}, resolved)
+
 
 class ManifestTests(unittest.TestCase):
     def setUp(self):
@@ -203,6 +258,19 @@ class ManifestTests(unittest.TestCase):
 
         # Assert
         self.assertIn("missing", str(raised.exception))
+
+    def test_targeting_pack_outside_the_closure_fails(self):
+        # Arrange
+        manifest = self.manifest([("Microsoft.Extensions.Logging.Abstractions", "10.0.0"),
+                                  ("Microsoft.NETCore.App.Ref", "10.0.16")])
+        resolved = {("microsoft.extensions.logging.abstractions", "10.0.0")}
+
+        # Act
+        with self.assertRaises(consumers.ConsumerError) as raised:
+            consumers.verify_manifest(manifest, self.archive, resolved, "Doka.Core", "1.2.3")
+
+        # Assert
+        self.assertIn("extra [('microsoft.netcore.app.ref', '10.0.16')]", str(raised.exception))
 
     def test_other_archive_digest_fails(self):
         # Arrange

@@ -13,6 +13,20 @@ entries stay under Unreleased.
 
 ## [Unreleased]
 
+## [0.10.1] - 2026-12-11
+
+### Fixed
+
+- `package-check.yml` and `release-candidate.yml` accept a package with
+  several target frameworks when the SDK of the repository has no targeting
+  pack for one of them, for example `net10.0;net11.0` with SDK 11. The
+  isolated consumer restored the missing pack and the packs of frameworks it
+  does not reference as package downloads, `sbom-tool` listed them as
+  components, and the check failed with `The SBOM components differ from the
+  closure`. The consumer now restores without targeting pack downloads, so the
+  SBOM lists only the package and its dependency closure; a download that
+  still appears fails the check with the downloaded packages named.
+
 ## [0.10.0] - 2026-12-07
 
 ### Changed

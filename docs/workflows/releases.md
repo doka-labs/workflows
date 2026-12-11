@@ -56,6 +56,9 @@ between them:
    metadata and payload of `package-check.yml`, restores each package in an isolated consumer from the candidate bytes and
    requires the restored archives to be byte-identical, generates one SPDX 2.2
    SBOM per package from that consumer with `sbom-tool` 4.1.5 and validates it,
+   requires the SBOM to list exactly the package's dependency closure (the
+   consumer downloads no targeting packs, also for a package with several
+   target frameworks the SDK has no pack for),
    verifies each Portable PDB against its assembly (`tools/NuGetSymbols`),
    attests build provenance and the SBOMs, and hands the candidate's text files
    to the stage and SBOM jobs as an artifact of its attempt. The stage job
