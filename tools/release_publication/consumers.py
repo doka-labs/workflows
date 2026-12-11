@@ -85,7 +85,16 @@ def restore_consumer(work: Path, package_id: str, version: str, frameworks: list
     properties = ElementTree.SubElement(project, "PropertyGroup")
     # WHY: NuGetAudit=false: a newly published advisory must not fail a release; vulnerabilities are the scheduled
     # dependency audit's and the pull request review's job. https://learn.microsoft.com/nuget/concepts/auditing-packages
-    for key, value in {"TargetFrameworks": ";".join(frameworks), "NuGetAudit": "false"}.items():
+    # The SDK adds a targeting pack it does not ship (SDK 11 has none for net10.0) and the packs of frameworks the
+    # project does not reference as PackageDownload items; sbom-tool reports these downloadDependencies as components,
+    # although they are the consumer's compiler inputs, not the package's closure, and they depend on the packs the
+    # runner has. The consumer is only restored, never built, so it needs no pack: EnableTargetingPackDownload=false
+    # (the task parameter of ProcessFrameworkReferences) and DisableTransitiveFrameworkReferenceDownloads=true.
+    # https://learn.microsoft.com/dotnet/core/project-sdk/msbuild-props#disabletransitiveframeworkreferencedownloads
+    # https://github.com/dotnet/sdk/blob/main/src/Tasks/Microsoft.NET.Build.Tasks/ProcessFrameworkReferences.cs
+    for key, value in {"TargetFrameworks": ";".join(frameworks), "NuGetAudit": "false",
+                       "EnableTargetingPackDownload": "false",
+                       "DisableTransitiveFrameworkReferenceDownloads": "true"}.items():
         ElementTree.SubElement(properties, key).text = value
 
     ElementTree.SubElement(ElementTree.SubElement(project, "ItemGroup"), "PackageReference",
@@ -128,6 +137,12 @@ def closure(assets: dict, package_id: str, version: str, frameworks: list[str]) 
                 "The consumer must reference exactly its package at its exact version.")
         require(not assets["project"]["restore"]["frameworks"][framework]["projectReferences"],
                 "The consumer must not contain project references.")
+        # WHY: NuGet records PackageDownload items as downloadDependencies outside "libraries", and sbom-tool reports
+        # them as components; any left over would put the consumer's tooling into the SBOM.
+        # https://learn.microsoft.com/nuget/consume-packages/packagedownload-functionality
+        downloads = assets["project"]["frameworks"][framework].get("downloadDependencies") or []
+        require(not downloads, f"The consumer restore downloads packages outside the package closure: {framework} "
+                               f"downloads {', '.join(item['name'] + ' ' + item['version'] for item in downloads)}.")
 
     libraries = assets["libraries"]
     resolved = set()
