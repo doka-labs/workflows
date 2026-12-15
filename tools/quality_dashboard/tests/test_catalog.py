@@ -61,6 +61,17 @@ class CatalogTestCase(EvidenceAssetTestCase):
 
 
 class BuildTests(CatalogTestCase):
+    def test_manifest_with_non_integer_version_cannot_supply_evidence(self):
+        # Arrange
+        self.fake.add(f"v{VERSION}", self.files({**self.manifest, "schemaVersion": 1.0}))
+
+        # Act
+        message = self.failure()
+
+        # Assert
+        self.assertIn("schemaVersion", message)
+        self.assertEqual([], self.fake.verified)
+
     def test_release_with_evidence_is_read_and_verified_against_its_manifest(self):
         # Arrange
         self.fake.add(f"v{VERSION}", self.files())

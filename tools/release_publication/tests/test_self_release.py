@@ -53,8 +53,8 @@ class ReleaseApi(FakeApi):
 
             return [self.release] if self.release else []
 
-        if route == f"repos/{REPOSITORY}/releases/latest" and self.posts:
-            return {"tag_name": self.release["tag_name"]}
+        if route == f"repos/{REPOSITORY}/releases/latest" and self.posts and self.posts[-1][1]["make_latest"] == "true":
+            return self.release
 
         return super().request(route, method, payload)
 
@@ -221,7 +221,7 @@ class SelfReleaseTests(unittest.TestCase):
         # Arrange
         existing = {"id": 1, "tag_name": TAG, "name": TAG, "body": NOTES, "draft": False, "prerelease": False,
                     "immutable": True, "html_url": "https://example.invalid/v0.1.0"}
-        api = ReleaseApi(tag_routes(), existing=existing)
+        api = ReleaseApi({**tag_routes(), f"repos/{REPOSITORY}/releases/latest": existing}, existing=existing)
 
         # Act
         result = self.release(api)
@@ -230,6 +230,22 @@ class SelfReleaseTests(unittest.TestCase):
         self.assertEqual([], api.posts)
         self.assertEqual(["gh", "release", "verify", TAG, "--repo", REPOSITORY], self.commands[-1])
         self.assertEqual("https://example.invalid/v0.1.0", result["url"])
+
+    def test_rerun_rejects_an_older_latest_without_republishing(self):
+        # Arrange
+        existing = {"id": 1, "tag_name": TAG, "name": TAG, "body": NOTES, "draft": False, "prerelease": False,
+                    "immutable": True}
+        routes = {**tag_routes(), **{key.replace(TAG, "v0.0.9"): value for key, value in tag_routes().items()},
+                  f"repos/{REPOSITORY}/releases/latest": {**existing, "tag_name": "v0.0.9"}}
+        api = ReleaseApi(routes, existing=existing)
+
+        # Act
+        with self.assertRaises(publication.PublicationError) as raised:
+            self.release(api)
+
+        # Assert
+        self.assertIn("Latest", str(raised.exception))
+        self.assertEqual([], api.posts)
 
     def test_other_release_of_the_tag_fails(self):
         # Arrange

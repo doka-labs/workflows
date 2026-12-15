@@ -13,6 +13,43 @@ entries stay under Unreleased.
 
 ## [Unreleased]
 
+## [0.11.0] - 2026-12-15
+
+### Added
+
+- `release-qualification.yml` accepts the optional `quality-reports` input
+  for up to eight self-contained HTML reports from a product job. The
+  qualification and `candidate.json` bind each report's ID, filename and
+  SHA-256 digest. Staging retries preserve the original bytes.
+- `api-reference.yml` builds **Quality > Reports** from verified release
+  assets, even after the workflow artifacts expire. Only reports of the
+  release that owns the site appear. Each report opens in a sandboxed
+  frame with working section links and separate in-memory storage.
+- To opt in, update the workflow and publication action pins together
+  before adding `reports` to schema 1 of `.github/quality-dashboard.json`.
+  Earlier readers reject that field. Existing callers need no changes
+  to keep their current dashboard.
+
+### Fixed
+
+- Change Scope keeps removed and renamed MSBuild inputs in the full check,
+  even when the last file in a referenced directory disappears.
+- Pages rechecks the dashboard settings under the deployment lock, including
+  disabled dashboards, and compares release assets beyond the first page.
+- Coverage evidence must agree with the gate's assessment of the recorded
+  assembly and critical class measurements.
+- Stable release reruns verify that GitHub Latest points to the published
+  version or a newer stable one. Once published, a rerun pushes neither
+  primary packages nor symbols.
+- Dashboard history and exports omit the overall coverage change when the
+  compared releases measure different assemblies.
+- The upload self-check distinguishes YAML comments from quoted and literal
+  path content and checks the value of the compression level.
+- Policy, dashboard, evidence and publication readers require integer schema
+  versions. JSON booleans and floating-point values no longer select version 1.
+- The publication example explains when nuget.org checks the environment
+  claim and which environment protections the action verifies.
+
 ## [0.10.1] - 2026-12-11
 
 ### Fixed

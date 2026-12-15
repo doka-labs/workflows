@@ -205,6 +205,60 @@ class ParseTests(EvidenceTestCase):
         # Assert
         self.assertIn("The finding of Doka.Core differs from the measured lines.", message)
 
+    def test_schema_version_must_be_integer_one(self):
+        for version in (True, 1.0, "1", None, 2):
+            with self.subTest(version=version):
+                # Arrange
+                document = {**self.document(), "schemaVersion": version}
+
+                # Act
+                message = self.failure(document)
+
+                # Assert
+                self.assertIn("is not doka.coverage-evidence with schemaVersion 1", message)
+
+    def test_passing_finding_below_assembly_floor_fails(self):
+        for field in ("minimumLinePercent", "minimumBranchPercent"):
+            with self.subTest(field=field):
+                # Arrange
+                document = self.document(context="release-candidate", version="1.0.0")
+                document["policy"]["snapshot"]["assemblies"][0][field] = 90
+                document["evaluation"]["findings"][0][field] = 90
+
+                # Act
+                message = self.failure(document)
+
+                # Assert
+                self.assertIn("The status of Doka.Core differs from the gate", message)
+
+    def test_passing_assembly_does_not_excuse_a_missed_critical_class_floor(self):
+        # Arrange
+        value = policy(line=50, branch=None, critical=[("Doka.Core.Thing", 90)])
+        document = self.document(lines=((1, 1, 0, 0), (2, 0, 0, 0)), value=value)
+        document["evaluation"]["findings"][1].update(status="passed", problems=[])
+        document["evaluation"]["status"] = "passed"
+
+        # Act
+        message = self.failure(document)
+
+        # Assert
+        self.assertIn("The status of Doka.Core.Thing differs from the gate", message)
+
+    def test_exact_floors_pass_for_an_earlier_release_attempt(self):
+        # Arrange
+        value = policy(line=50, branch=None, critical=[("Doka.Core.Thing", 50)])
+        document = self.document(lines=((1, 1, 0, 0), (2, 0, 0, 0)), value=value,
+                                 context="release-candidate", version="1.0.0",
+                                 environment={**ENVIRONMENT, "GITHUB_RUN_ATTEMPT": "1"})
+        data = evidence.serialize(document)
+
+        # Act
+        parsed = evidence.parse(data)
+
+        # Assert
+        self.assertEqual(1, parsed["identity"]["runAttempt"])
+        self.assertEqual(["passed", "passed"], [item["status"] for item in parsed["evaluation"]["findings"]])
+
     def test_passed_status_beside_a_failed_finding_fails(self):
         # Arrange
         document = self.document(value=policy(line=90, branch=50))
@@ -215,6 +269,29 @@ class ParseTests(EvidenceTestCase):
 
         # Assert
         self.assertIn("evaluation.status differs from its findings.", message)
+
+    def test_failed_finding_keeps_the_producers_original_wording(self):
+        # Arrange
+        document = self.document(value=policy(line=90, branch=50))
+        document["evaluation"]["findings"][0]["problems"] = ["Doka.Core missed the line floor."]
+        data = evidence.serialize(document)
+
+        # Act
+        parsed = evidence.parse(data)
+
+        # Assert
+        self.assertEqual(document, parsed)
+
+    def test_malformed_shipped_assembly_fails_before_gate_replay(self):
+        # Arrange
+        document = self.document()
+        document["policy"]["shippedAssemblies"] = [{}]
+
+        # Act
+        message = self.failure(document)
+
+        # Assert
+        self.assertIn("policy is invalid", message)
 
     def test_finding_with_another_floor_than_the_policy_fails(self):
         # Arrange

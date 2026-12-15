@@ -83,12 +83,14 @@ def release(api, root: Path, repository: str, tag: str, *, attempts: int = 30, s
     require(checkout(root) == commit, f"The checkout is not the commit of {tag}.")
     require(belongs(root, commit), f"{commit} is not part of {BRANCH}.")
     wait_for_self_check(api, repository, commit, attempts=60, sleep=sleep)
+
     notes = publication.release_notes(root, version)
     prerelease = policies.parse_version(version).is_prerelease
     existing = publication.release_for(api, repository, tag)
-    promote = False
+
     if existing is None:
         promote = publication.latest_flag(api, repository, version)
+
         # WHY: make_latest "Defaults to true for newly published releases", so it is always set explicitly.
         # Without assets there is nothing to attach to a draft first. https://docs.github.com/en/rest/releases/releases
         api.request(f"repos/{repository}/releases", "POST", {
@@ -116,8 +118,6 @@ def release(api, root: Path, repository: str, tag: str, *, attempts: int = 30, s
         require(attempt + 1 < attempts, f"{tag} did not become an immutable, verified release in time.")
         sleep(10)
 
-    if promote:
-        latest = api.request(f"repos/{repository}/releases/latest")
-        require(latest.get("tag_name") == tag, f"GitHub did not make {tag} Latest.")
+    publication.verify_latest(api, repository, version)
 
     return {"tag": tag, "version": version, "commit": commit, "url": published.get("html_url", "")}

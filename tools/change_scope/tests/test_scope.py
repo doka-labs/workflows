@@ -136,6 +136,20 @@ class ClassifyTests(unittest.TestCase):
 
 
 class PolicyTests(unittest.TestCase):
+    def test_only_integer_version_one_is_supported(self):
+        for version in (True, 1.0, "1", None, 2):
+            with self.subTest(version=version):
+                # Arrange
+                repository = Repository(policy={**POLICY, "schemaVersion": version})
+                self.addCleanup(repository.close)
+
+                # Act
+                with self.assertRaises(scope.ScopeError) as raised:
+                    scope.load_policy(repository.root)
+
+                # Assert
+                self.assertIn("schemaVersion", str(raised.exception))
+
     def test_missing_policy_makes_every_change_full(self):
         # Arrange
         repository = Repository(policy=None)
@@ -159,6 +173,122 @@ class PolicyTests(unittest.TestCase):
 
         # Assert
         self.assertIn("relative path patterns", str(raised.exception))
+
+
+class RemovedInputTests(unittest.TestCase):
+    def setUp(self):
+        self.repository = Repository()
+        self.addCleanup(self.repository.close)
+        self.guide = self.repository.root / "docs/guide.md"
+
+    def prepare_copy(self, source="docs/guide.md"):
+        self.repository.write("src/Core.csproj", '<Project><Target Name="Notes">'
+                              f'<Copy SourceFiles="$(MSBuildThisFileDirectory)../{source}" '
+                              'DestinationFolder="out/" /></Target></Project>')
+        self.repository.base = self.repository.commit()
+
+    def test_deleted_task_input_is_full(self):
+        # Arrange
+        self.prepare_copy()
+        self.guide.unlink()
+
+        # Act
+        result = self.repository.classify()
+
+        # Assert
+        self.assertEqual("full", result["scope"])
+        self.assertEqual(["docs/guide.md"], result["nonDocumentation"])
+
+    def test_rename_between_documentation_paths_protects_the_old_input(self):
+        # Arrange
+        self.prepare_copy()
+        self.guide.rename(self.guide.with_name("other.md"))
+
+        # Act
+        result = self.repository.classify()
+
+        # Assert
+        self.assertEqual("full", result["scope"])
+        self.assertEqual(2, result["paths"])
+        self.assertEqual(["docs/guide.md"], result["nonDocumentation"])
+
+    def test_last_document_removed_from_a_referenced_directory_is_full(self):
+        # Arrange
+        self.repository.write("src/Core.csproj", '<Project><PropertyGroup>'
+                              '<InputRoot>$(MSBuildProjectDirectory)/../docs</InputRoot>'
+                              '</PropertyGroup></Project>')
+        self.repository.base = self.repository.commit()
+        self.guide.unlink()
+        self.guide.parent.rmdir()
+
+        # Act
+        result = self.repository.classify()
+
+        # Assert
+        self.assertEqual("full", result["scope"])
+        self.assertEqual(["docs/guide.md"], result["nonDocumentation"])
+
+    def test_deleted_input_reached_through_a_directory_link_is_full(self):
+        # Arrange
+        (self.repository.root / "manual").symlink_to("docs", target_is_directory=True)
+        self.prepare_copy("manual/guide.md")
+        self.guide.unlink()
+
+        # Act
+        result = self.repository.classify()
+
+        # Assert
+        self.assertEqual("full", result["scope"])
+
+    def test_removed_input_through_a_link_to_the_repository_root_is_full(self):
+        # Arrange
+        (self.repository.root / "alias").symlink_to(".", target_is_directory=True)
+        self.prepare_copy("alias/docs/guide.md")
+        self.guide.rename(self.guide.with_name("other.md"))
+
+        # Act
+        result = self.repository.classify()
+
+        # Assert
+        self.assertEqual("full", result["scope"])
+        self.assertEqual(["docs/guide.md"], result["nonDocumentation"])
+
+    def test_link_to_the_repository_root_does_not_protect_unrelated_documents(self):
+        # Arrange
+        (self.repository.root / "alias").symlink_to(".", target_is_directory=True)
+        self.prepare_copy("alias/docs/guide.md")
+        self.repository.write("docs/other.md", "Other")
+
+        # Act
+        result = self.repository.classify()
+
+        # Assert
+        self.assertEqual("docs", result["scope"])
+
+    def test_task_input_replaced_by_a_directory_keeps_the_old_file_protected(self):
+        # Arrange
+        self.prepare_copy()
+        self.guide.unlink()
+        self.repository.write("docs/guide.md/notes.md", "Notes")
+
+        # Act
+        result = self.repository.classify()
+
+        # Assert
+        self.assertIn("docs/guide.md", result["nonDocumentation"])
+
+    def test_rename_of_unrelated_documentation_stays_docs(self):
+        # Arrange
+        self.repository.write("docs/other.md", "Other")
+        self.prepare_copy()
+        self.guide.with_name("other.md").rename(self.guide.with_name("notes.md"))
+
+        # Act
+        result = self.repository.classify()
+
+        # Assert
+        self.assertEqual("docs", result["scope"])
+        self.assertEqual(2, result["paths"])
 
 
 class PackedFileTests(unittest.TestCase):
@@ -346,6 +476,18 @@ class MSBuildReachTests(unittest.TestCase):
         # Arrange
         (self.repository.root / "linked-docs").symlink_to("docs", target_is_directory=True)
         files = {"build/Inputs.props": '<Project><ItemGroup><AdditionalFiles Include="../../linked-docs/**/*.md" />'
+                                       "</ItemGroup></Project>"}
+
+        # Act
+        result = self.change_after(files, "docs/reference/guide.md")
+
+        # Assert
+        self.assertEqual("full", result["scope"])
+
+    def test_glob_through_a_link_to_the_repository_root_is_full(self):
+        # Arrange
+        (self.repository.root / "alias").symlink_to(".", target_is_directory=True)
+        files = {"build/Inputs.props": '<Project><ItemGroup><AdditionalFiles Include="../../alias/docs/**/*.md" />'
                                        "</ItemGroup></Project>"}
 
         # Act

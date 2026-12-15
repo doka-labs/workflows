@@ -17,6 +17,15 @@ from pathlib import Path
 
 TEXT_EXTENSIONS = frozenset((".json", ".log", ".trx", ".txt", ".sql", ".md", ".xml", ".csv", ".sarif"))
 GLOB_CHARACTERS = re.compile(r"[*?\[\]]")
+
+# WHY: upload-artifact reads path and compression-level with getInput, which applies JavaScript trim().
+# Python's default strip misses U+FEFF, so a quoted exclusion could otherwise look like a literal path.
+# https://github.com/actions/upload-artifact/blob/cf430e030ddbb5b0abf93d22962f4752f3646cd9/src/upload/input-helper.ts#L8-L40
+# https://github.com/actions/toolkit/blob/main/packages/core/src/core.ts#L141-L152
+# https://tc39.es/ecma262/multipage/text-processing.html#sec-trimstring
+INPUT_WHITESPACE = (" \t\n\r\v\f\u00a0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008"
+                    "\u2009\u200a\u2028\u2029\u202f\u205f\u3000\ufeff")
+
 # WHY: YAML permits multiple spaces and tabs between a key's colon and its value, outside indentation.
 # https://yaml.org/spec/1.2.2/#62-separation-spaces
 UPLOAD = re.compile(r"^(?P<indent> *)(?:- )?uses:[ \t]+[\"']?actions/upload-artifact@", re.MULTILINE)
@@ -26,61 +35,120 @@ class UploadError(RuntimeError):
     """An artifact upload would not be limited to named text evidence files."""
 
 
-def _with_block(lines: list[str], start: int, indent: int) -> list[str]:
-    """Return the lines of the step's `with:` mapping that follows the `uses:` line."""
-    block, inside, key_indent = [], False, None
+def _with_block(lines: list[str], start: int, indent: int, where: str) -> dict[str, list[str]]:
+    """Group each input with its continuation lines, including any indented literal data."""
+    inputs = {}
+    inside = False
+    key_indent = None
+    key = ""
+
     for line in lines[start + 1:]:
         stripped = line.strip()
         current = len(line) - len(line.lstrip(" "))
-        if stripped and current <= indent - 2:
-            break
 
-        if stripped.startswith("- ") and current <= indent:
+        if not stripped:
+            continue
+
+        if key_indent is not None and current > key_indent:
+            inputs[key].append(line)
+            continue
+
+        if stripped.startswith("#"):
+            # WHY: This comment is outside the input. Later comments can be indented again without
+            # becoming part of its literal content. https://yaml.org/spec/1.2.2/#8112-block-chomping-indicator
+            key_indent = None
+            continue
+
+        if current < indent or (current == indent and stripped.startswith("- ")):
             break
 
         if not inside:
-            if stripped == "with:":
-                inside, key_indent = True, current + 2
-
+            inside = current == indent and re.fullmatch(r"with:(?:[ \t]+#.*)?", stripped) is not None
             continue
 
-        if stripped and current < key_indent:
+        if current == indent:
             break
 
-        block.append(line)
+        key, separator, value = stripped.partition(":")
+        key = key.strip().lower()
 
-    return block
+        if not separator or not re.fullmatch(r"[\w-]+", key) or key in inputs:
+            raise UploadError(f"{where}: unsupported or duplicate upload input '{key}'.")
+
+        key_indent = current
+        inputs[key] = [value.strip()]
+
+    return inputs
 
 
-def _paths(block: list[str]) -> list[str]:
-    """Return the entries of the `path:` input, as a single value or a literal block."""
-    for index, line in enumerate(block):
-        match = re.match(r"^( *)path:\s*(.*)$", line)
-        if not match:
-            continue
+def _scalar(lines: list[str], where: str) -> list[str]:
+    """Read the repository's single-line scalars and literal lists of paths."""
+    value, *continuation = lines
 
-        value = match[2].strip()
-        if value and value != "|":
-            return [value]
+    # WHY: The first non-empty line fixes the literal indentation. A less indented comment ends the block,
+    # and later comments may be indented again. At content indentation a leading '#' belongs to the path.
+    # https://yaml.org/spec/1.2.2/#8111-block-indentation-indicator
+    # https://yaml.org/spec/1.2.2/#8112-block-chomping-indicator
+    if re.fullmatch(r"\|[-+]?(?:[ \t]+#.*)?", value):
+        if not continuation:
+            raise UploadError(f"{where} is empty.")
 
-        indent = len(match[1])
+        prefix = " " * (len(continuation[0]) - len(continuation[0].lstrip(" ")))
         entries = []
-        for entry in block[index + 1:]:
-            if entry.strip() and len(entry) - len(entry.lstrip(" ")) <= indent:
+
+        for index, line in enumerate(continuation):
+            if not line.startswith(prefix):
+                if any(not item.lstrip().startswith("#") for item in continuation[index:]):
+                    raise UploadError(f"{where} has an invalid literal indentation.")
+
                 break
 
-            if entry.strip():
-                entries.append(entry.strip())
+            entries.append(line.strip(INPUT_WHITESPACE))
 
         return entries
 
-    raise UploadError("An upload step has no path input.")
+    # WHY: Comments require separation outside quotes. Guessing where an escape or a folded line ends
+    # could turn a binary input into a text file, so reject unsupported forms instead.
+    # https://yaml.org/spec/1.2.2/#66-comments
+    # https://yaml.org/spec/1.2.2/#73-flow-scalar-styles
+    if any(not line.lstrip().startswith("#") for line in continuation):
+        raise UploadError(f"{where} has an unsupported continuation.")
+
+    quoted = re.fullmatch(r"""('(?:[^']|'')*'|"[^"\\]*")(?:[ \t]+#.*)?""", value)
+    if quoted:
+        content = quoted[1][1:-1].strip(INPUT_WHITESPACE)
+
+        return [content.replace("''", "'") if value.startswith("'") else content]
+
+    if value and value[0] not in "'\"#|>&*![{":
+        return [re.split(r"[ \t]+#", value, maxsplit=1)[0].strip(INPUT_WHITESPACE)]
+
+    raise UploadError(f"{where} has an unsupported YAML value.")
+
+
+def _paths(inputs: dict[str, list[str]], where: str) -> list[str]:
+    """Require explicit compression levels to be verifiable before checking the paths."""
+    if "compression-level" in inputs:
+        # WHY: Level zero disables compression. A dynamic input would leave that decision unchecked.
+        # https://github.com/actions/upload-artifact#altering-compressions-level-speed-v-size
+        levels = _scalar(inputs["compression-level"], f"{where}: compression-level")
+        if len(levels) != 1 or not re.fullmatch("[0-9]", levels[0]):
+            raise UploadError(f"{where}: unsupported compression-level.")
+
+        if levels[0] == "0":
+            raise UploadError(f"{where}: compression-level 0 uploads evidence uncompressed.")
+
+    if "path" not in inputs:
+        raise UploadError(f"{where}: an upload step has no path input.")
+
+    return _scalar(inputs["path"], f"{where}: path")
 
 
 def check_workflow(text: str, label: str) -> int:
     """Check every upload step of one workflow and return how many were checked."""
     lines = text.splitlines()
     count = 0
+
     for number, line in enumerate(lines):
         match = UPLOAD.match(line)
         if not match:
@@ -88,13 +156,10 @@ def check_workflow(text: str, label: str) -> int:
 
         count += 1
         indent = len(match["indent"]) + (2 if line.lstrip().startswith("- ") else 0)
-        block = _with_block(lines, number, indent)
         where = f"{label}:{number + 1}"
-        for entry in block:
-            if re.match(r"^\s*compression-level:\s*['\"]?0['\"]?\s*$", entry):
-                raise UploadError(f"{where}: compression-level 0 uploads evidence uncompressed.")
+        block = _with_block(lines, number, indent, where)
 
-        for path in _paths(block):
+        for path in _paths(block, where):
             name = path.rsplit("/", 1)[-1]
             if GLOB_CHARACTERS.search(path) or path.startswith("!"):
                 raise UploadError(f"{where}: '{path}' is a pattern; name each evidence file.")
@@ -112,9 +177,11 @@ def check_workflow(text: str, label: str) -> int:
 def check_repository(root: Path) -> int:
     """Check all workflows of the repository and return the number of upload steps."""
     total = 0
+
     # WHY: GitHub reads workflow files with both extensions: "Workflow files use YAML syntax, and must have either a
     # .yml or .yaml file extension." https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax
     workflows = root / ".github" / "workflows"
+
     for path in sorted([*workflows.glob("*.yml"), *workflows.glob("*.yaml")]):
         total += check_workflow(path.read_text(encoding="utf-8"), path.relative_to(root).as_posix())
 

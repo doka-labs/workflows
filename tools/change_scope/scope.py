@@ -64,7 +64,11 @@ def load_policy(root: Path) -> list[str]:
     except (OSError, ValueError) as error:
         raise ScopeError(f"Cannot read {POLICY_PATH}.") from error
 
-    if not isinstance(policy, dict) or set(policy) != POLICY_FIELDS or policy["schemaVersion"] != 1:
+    # WHY: Only integer 1 selects this policy. JSON true and 1.0 compare equal to 1 in Python.
+    # https://docs.python.org/3/library/json.html#json.JSONDecoder
+    # https://docs.python.org/3/library/stdtypes.html#numeric-types-int-float-complex
+    if (not isinstance(policy, dict) or set(policy) != POLICY_FIELDS
+            or type(policy["schemaVersion"]) is not int or policy["schemaVersion"] != 1):
         raise ScopeError(f"{POLICY_PATH} must use schemaVersion 1 with exactly: documentation.")
 
     patterns = policy["documentation"]
@@ -86,7 +90,8 @@ def tracked_files(root: Path) -> list[str]:
     return sorted(path.relative_to(root).as_posix() for path in root.rglob("*") if path.is_file())
 
 
-def build_inputs(root: Path, files: list[str] | None = None, patterns: list[str] | None = None) -> dict:
+def build_inputs(root: Path, files: list[str] | None = None, patterns: list[str] | None = None,
+                 *, changes: list[str] | None = None) -> dict:
     """Return what MSBuild can read: project directories, referenced paths, globs, file-name patterns and links."""
     files = tracked_files(root) if files is None else files
     inputs = {"directories": set(), "paths": set(), "globs": [], "names": set(), "projectRelative": set(),
@@ -130,20 +135,23 @@ def build_inputs(root: Path, files: list[str] | None = None, patterns: list[str]
                         _add_input(inputs, root, project.parent, value.strip())
 
             # WHY: Properties and task parameters name files too (CodeAnalysisRuleSet, ReadLinesFromFile File=...);
-            # any literal value that names an existing file or directory of the repository counts as an input.
+            # a literal can name a repository file or directory that the change itself removes.
+            # https://learn.microsoft.com/visualstudio/msbuild/copy-task
             values = [*(element.attrib.values()), *([element.text] if len(element) == 0 and element.text else [])]
             for text in values:
                 for value in text.split(";"):
                     _add_candidate(inputs, root, project.parent, value.strip())
 
-    _resolve_project_relative(inputs, root)
+    _resolve_project_relative(inputs, root, changes or [])
     _expand_name_templates(inputs, root, _property_sources(files, patterns or []), definitions)
     _follow_links(inputs)
     inputs["globs"] = list(dict.fromkeys(inputs["globs"]))
+
     # One expression for every glob and file-name pattern: matching them one by one recompiles each pattern for
     # every path (MySql yields thousands of globs from project-relative includes).
     inputs["globMatch"] = _union([glob_regex(pattern) for pattern in inputs["globs"]])
     inputs["nameMatch"] = _union([fnmatch.translate(name) for name in sorted(inputs["names"])])
+
     return inputs
 
 
@@ -277,7 +285,7 @@ def _links(root: Path, files: list[str]) -> dict[str, str]:
     return links
 
 
-def _resolve_project_relative(inputs: dict, root: Path) -> None:
+def _resolve_project_relative(inputs: dict, root: Path, changes: list[str]) -> None:
     """Resolve project-relative paths and property candidates against every project directory."""
     # WHY: $(MSBuildProjectDirectory) is the directory of the project being built, and a file imported by several
     # projects resolves once per project; a relative path can leave that directory ("../../docs/rules.md"), so it
@@ -300,13 +308,34 @@ def _resolve_project_relative(inputs: dict, root: Path) -> None:
             else:
                 inputs["paths"].add(pattern)
 
+    # WHY: The checkout lacks deleted paths, including the old side of a rename under --no-renames.
+    # Match the diff's exact paths and their parents too, even when the last file in a directory vanished.
+    # A surviving link may still name the missing input under a different spelling.
+    # https://git-scm.com/docs/git-diff#_raw_output_format
+    changed = set(changes)
+
+    for link, target in inputs["links"].items():
+        for name in changes:
+            alias = _rebase(name, target, link)
+            if alias is not None:
+                changed.add(alias)
+
+    parents = {parent.as_posix() for name in changed for parent in PurePosixPath(name).parents}
+
     for base, value in sorted(inputs.pop("candidates")):
         for directory in sorted({base, *inputs["directories"]}):
             path = _within(directory, value)
-            if path is None or not (root / path).exists():
+            if path is None:
                 continue
 
-            if (root / path).is_dir():
+            # WHY: A file can become a directory in the same diff. Protect both the file and its descendants.
+            if path in changed:
+                inputs["paths"].add(path)
+
+            if path not in parents and not (root / path).exists():
+                continue
+
+            if path in parents or (root / path).is_dir():
                 # WHY: A task that receives a directory can read anything below it, the root and directories that
                 # hold projects included; Exec, for example, runs any command with it.
                 # https://learn.microsoft.com/visualstudio/msbuild/exec-task
@@ -315,16 +344,30 @@ def _resolve_project_relative(inputs: dict, root: Path) -> None:
                 inputs["paths"].add(path)
 
 
+def _rebase(name: str, source: str, destination: str) -> str | None:
+    """Translate a repository path or glob between the two spellings of a link."""
+    # WHY: Git paths have no "./" prefix, but a link to the checkout root resolves to ".". Translate by
+    # components in both directions. Pure paths drop the dot without consulting a deleted file on disk.
+    # https://docs.python.org/3/library/pathlib.html#pure-paths
+    path = PurePosixPath(name)
+    if not path.is_relative_to(source):
+        return None
+
+    return (PurePosixPath(destination) / path.relative_to(source)).as_posix()
+
+
 def _follow_links(inputs: dict) -> None:
     """Add the target spelling of every input path or glob that passes through a symbolic link."""
     for link, target in sorted(inputs["links"].items()):
         for path in sorted(inputs["paths"]):
-            if path == link or path.startswith(f"{link}/"):
-                inputs["paths"].add(target + path[len(link):])
+            resolved = _rebase(path, link, target)
+            if resolved is not None:
+                inputs["paths"].add(resolved)
 
         for pattern in list(inputs["globs"]):
-            if pattern.startswith(f"{link}/"):
-                inputs["globs"].append(target + pattern[len(link):])
+            resolved = _rebase(pattern, link, target)
+            if resolved is not None:
+                inputs["globs"].append(resolved)
 
 
 def _within(directory: str, value: str) -> str | None:
@@ -516,10 +559,12 @@ def classify(root: Path, base: str, head: str) -> dict:
     """Return the scope of the change from base to head, judged by the policy and the tracked files at root."""
     patterns = load_policy(root)
     paths, links = changed_paths_and_links(root, base, head)
+
     files = tracked_files(root)
-    inputs = build_inputs(root, files, patterns)
+    inputs = build_inputs(root, files, patterns, changes=paths)
     inputs["linkPaths"].update(links)
     inputs["decisionIndexes"] = decision_indexes(root, files, patterns)
+
     # WHY: The policy is the repository's declaration that nothing reads these paths. It is overruled only by what
     # the tracked files state: a protected file type, a project directory, or a path a project includes or packs.
     # Whether a test or script opens a declared document by name is not searched for: words in source text do not
@@ -528,6 +573,7 @@ def classify(root: Path, base: str, head: str) -> dict:
     # after all fails in the next scheduled, push or release run.
     others = sorted(path for path in paths if not is_documentation(path, patterns, inputs))
     scope = "docs" if patterns and paths and not others else "full"
+
     return {"scope": scope, "paths": len(paths), "nonDocumentation": others[:20]}
 
 

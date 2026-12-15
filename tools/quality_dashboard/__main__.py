@@ -35,18 +35,26 @@ def _output(name: str, value: str) -> None:
             stream.write(f"{name}={value}\n")
 
 
-def fingerprint(api, repository: str) -> str:
-    """Return a digest of the published releases and their assets, as the release API lists them."""
-    # WHY: The site is built from the releases; when one is published between the build and the deployment, the
-    # built site lacks it. The same digest computed again before deploying shows that, without downloading or
-    # verifying anything a second time.
-    listed = []
-    for release in catalog.published(api, repository):
-        assets = api.request(f"repos/{repository}/releases/{release['id']}/assets?per_page=100")
-        listed.append([release["tag"], sorted([asset.get("name"), asset.get("digest"), asset.get("size")]
-                                              for asset in assets if isinstance(asset, dict))])
+def fingerprint(api, repository: str, settings: dict | None) -> str:
+    """Bind the site to its settings and, for a dashboard, its release history."""
+    # WHY: A second settings read during the build could bind a site containing source text to a later opt-out.
+    # Hash the exact settings used by projection.write. Even a site without a dashboard must pass the recheck,
+    # but it has no history to fetch. A missing file and an explicit opt-out remain distinguishable.
+    # https://docs.github.com/en/rest/repos/contents#get-repository-content
+    listed = {}
 
-    return hashlib.sha256(json.dumps(listed, sort_keys=True).encode("utf-8")).hexdigest()
+    if settings and settings["enabled"]:
+        for release in catalog.published(api, repository):
+            # WHY: GitHub returns at most 100 assets per page. Use the same complete inventory as read_evidence
+            # and sort by name so moving an asset between pages does not invalidate an unchanged site.
+            # https://docs.github.com/en/rest/releases/assets#list-release-assets
+            assets = publication.release_assets(api, repository, release)
+            listed[release["tag"]] = {name: [asset.get("digest"), asset.get("size")]
+                                      for name, asset in assets.items()}
+
+    inputs = {"settings": settings, "releases": listed}
+
+    return hashlib.sha256(json.dumps(inputs, sort_keys=True).encode("utf-8")).hexdigest()
 
 
 def recorded_configuration(api, repository: str, tag: str, *, verify=attestation.verify,
@@ -58,16 +66,19 @@ def recorded_configuration(api, repository: str, tag: str, *, verify=attestation
         return None
 
     data = download(repository, assets[publication.CANDIDATE])
-    manifest = json.loads(data)
+
     with tempfile.TemporaryDirectory(prefix="site-owner-") as directory:
         path = Path(directory, publication.CANDIDATE)
         path.write_bytes(data)
+        manifest = publication.read_release_document(path)
+
         # WHY: The qualification of a release is found through the run that attested its candidate manifest, as
         # publication finds it (verify_candidate); a qualification of another run could name another pack.
         origin = attestation.latest(verify(path, repository, attestation.SLSA_PROVENANCE,
                                            source_digest=manifest["commit"], source_ref=manifest["sourceRef"]))
 
     qualification = publication.run_qualification(manifest, origin["runId"], origin["attempt"], verify=verify)
+
     # WHY: Qualifications from workflows 0.6.0 on record the configuration of each validated package; earlier
     # ones do not, and then only the caller's input is known.
     recorded = {item.get("configuration") for item in qualification.get("packageValidation", [])
@@ -79,8 +90,8 @@ def recorded_configuration(api, repository: str, tag: str, *, verify=attestation
     return recorded.pop() if recorded else None
 
 
-def repository_settings(api, repository: str) -> dict:
-    """Return the dashboard settings on the default branch; a repository without the file has no dashboard."""
+def repository_settings(api, repository: str) -> dict | None:
+    """Return the dashboard settings on the default branch, or None for a missing file."""
     # WHY: The file holds presentation only; the evidence of each release is attested with that release. Read from
     # the default branch, the current settings also hold for the site of a release whose commit predates the file,
     # so a repository can enable its dashboard without publishing a release for it. Without "ref" the contents API
@@ -92,7 +103,7 @@ def repository_settings(api, repository: str) -> dict:
         if error.code != "github_http_error" or error.http_status != 404:
             raise
 
-        return dict(config.DISABLED)
+        return None
 
     if not isinstance(response, dict) or not isinstance(response.get("content"), str):
         raise config.ConfigError("Cannot read quality-dashboard.json from the default branch.")
@@ -146,7 +157,8 @@ def plan(api, repository: str, tag: str, configuration: str, *, verify=attestati
 
     # WHY: The site of another release is built again only for a dashboard, whose history changes with every
     # release; without one the published site already is what that release built.
-    if repository_settings(api, repository)["enabled"]:
+    settings = repository_settings(api, repository)
+    if settings and settings["enabled"]:
         recorded = recorded_configuration(api, repository, owner, verify=verify, download=download)
         builds.append({"tag": owner, "configuration": recorded or configuration, "role": "owner"})
 
@@ -176,6 +188,19 @@ def verify_site(directory: Path) -> str:
                                                         "vendor/LICENSE", "vendor/NOTICE")]
     required += [quality / "badges" / name for name in ("line-coverage.svg", "branch-coverage.svg",
                                                         "quality-gate.svg", site.ICON_LICENSE)]
+    expected = {quality / "reports" / item["id"] / "index.html": item["sha256"]
+                for item in data.get("reports", [])}
+
+    # WHY: DocFX copies wrappers as resources. Verify the copied bytes and
+    # reject stray files, especially directly addressable unsandboxed HTML.
+    actual = {path for path in (quality / "reports").rglob("*") if path.is_file()}
+    if actual != expected.keys() or any(hashlib.sha256(path.read_bytes()).hexdigest() != expected[path]
+                                        for path in actual):
+        raise projection.ProjectionError("The built report pages differ from the selected wrappers.")
+
+    if expected:
+        required.append(quality / "reports.html")
+
     for release in data["releases"]:
         if release["evidence"] == "available":
             summary = quality / "data" / "releases" / f"{release['tag']}.json"
@@ -214,13 +239,16 @@ def main(argv: list[str] | None = None) -> int:
     """Run one command and return its exit code."""
     parser = argparse.ArgumentParser(prog="python3 -m tools.quality_dashboard")
     commands = parser.add_subparsers(dest="command", required=True)
+
     build = commands.add_parser("build", help="Write the dashboard of a repository into its DocFX stage.")
     build.add_argument("--repository", required=True)
     build.add_argument("--root", type=Path, required=True, help="Checkout of the released tag.")
     build.add_argument("--stage", type=Path, required=True, help="The .docfx directory of the checkout.")
     build.add_argument("--tag", required=True, help="Released tag the site documents.")
+
     preview = commands.add_parser("preview", help="Write a dashboard of synthetic releases into a DocFX stage.")
     preview.add_argument("--stage", type=Path, required=True)
+
     planned = commands.add_parser("plan", help="Name the tags a release run builds.")
     planned.add_argument("--repository", required=True)
     planned.add_argument("--tag", required=True, help="Released tag v<version>.")
@@ -228,23 +256,28 @@ def main(argv: list[str] | None = None) -> int:
                          help="MSBuild configuration in which the released tag's packages were packed.")
     planned.add_argument("--ref", help="Git ref of the run, refs/heads/<branch>. A run on another branch than the "
                                        "default branch builds its tag and hands the deployment over.")
-    print_fingerprint = commands.add_parser("fingerprint", help="Print the digest of the published releases.")
+
+    print_fingerprint = commands.add_parser("fingerprint", help="Print the digest of the dashboard inputs.")
     print_fingerprint.add_argument("--repository", required=True)
     print_fingerprint.add_argument("--expect", help="Fail unless the digest equals this one.")
+
     verify = commands.add_parser("verify-site", help="Check the dashboard files of a built site.")
     verify.add_argument("--site", type=Path, required=True)
     args = parser.parse_args(argv)
+
     try:
         if args.command == "build":
             api = GitHub()
             settings = repository_settings(api, args.repository)
-            if not settings["enabled"]:
+            _output("fingerprint", fingerprint(api, args.repository, settings))
+
+            if not settings or not settings["enabled"]:
                 _output("enabled", "false")
                 print("The repository enables no quality dashboard; the site is built without one.")
+
                 return 0
 
-            _output("fingerprint", fingerprint(api, args.repository))
-            entries = catalog.build(api, args.repository)
+            entries = catalog.build(api, args.repository, documentation_tag=args.tag)
             if settings["publishSourceText"]:
                 fetch_commits(args.root.resolve(), entries)
 
@@ -252,8 +285,10 @@ def main(argv: list[str] | None = None) -> int:
             written = projection.write(stage / "quality" / "data", args.repository, entries, settings,
                                        documentation_tag=args.tag, root=args.root.resolve())
             site.write(stage, written)
+
             _output("enabled", "true")
             print(f"Dashboard for {len(written['releases'])} releases.")
+
             return 0
 
         if args.command == "plan":
@@ -284,13 +319,18 @@ def main(argv: list[str] | None = None) -> int:
             return 0
 
         if args.command == "fingerprint":
-            value = fingerprint(GitHub(), args.repository)
+            api = GitHub()
+            settings = repository_settings(api, args.repository)
+            value = fingerprint(api, args.repository, settings)
+
             if args.expect is not None and value != args.expect:
-                print("::error::A release was published or changed after the site was built; run the workflow "
-                      "again to build the site from the current releases.", file=sys.stderr)
+                print("::error::The site fingerprint is missing or the dashboard settings or releases changed. "
+                      "Run the workflow again to rebuild the site.", file=sys.stderr)
+
                 return 1
 
             print(value)
+
             return 0
 
         print(f"Dashboard files are complete: {verify_site(args.site.resolve())}.")

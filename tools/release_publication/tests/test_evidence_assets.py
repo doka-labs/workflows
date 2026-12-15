@@ -1,10 +1,18 @@
 import hashlib
 import json
+from unittest import mock
 
 from tools.coverage.tests.test_coverage import NOW
+from tools.quality_dashboard import reports
 from tools.release_lines import qualification
-from tools.release_lines.tests.test_evidence_binding import (GATES, REGRESSION, SNAPSHOT, TESTS, VERSION,
-                                                              BindingTestCase)
+from tools.release_lines.tests.test_evidence_binding import (
+    GATES,
+    REGRESSION,
+    SNAPSHOT,
+    TESTS,
+    VERSION,
+    BindingTestCase,
+)
 from tools.release_publication import publication
 
 
@@ -198,6 +206,23 @@ class HandoffTests(EvidenceAssetTestCase):
                           (self.directory / "coverage-evidence.json").read_bytes()),
                          (names, (output / "coverage-evidence.json").read_bytes()))
 
+    def test_evidence_handoff_rejects_boolean_schema_version_before_copying_evidence(self):
+        # Arrange
+        handoff, _, _ = self.assemble(self.manifest)
+        path = handoff / "evidence-handoff" / "evidence.json"
+        document = json.loads(path.read_text(encoding="ascii"))
+        document["schemaVersion"] = True
+        path.write_text(json.dumps(document), encoding="ascii")
+        output = self.reports / "retry"
+
+        # Act
+        with self.assertRaises(publication.PublicationError) as raised:
+            publication.assemble_candidate(handoff, self.reports, output)
+
+        # Assert
+        self.assertIn("schemaVersion", str(raised.exception))
+        self.assertFalse((output / "coverage-evidence.json").exists())
+
     def test_candidate_without_evidence_writes_an_empty_handoff(self):
         # Arrange
         del self.manifest["evidence"]
@@ -236,3 +261,127 @@ class InvalidEvidenceTests(EvidenceAssetTestCase):
 
         # Assert
         self.assertIn("The evidence of the candidate is invalid", message)
+
+
+class ReportPublicationTests(EvidenceAssetTestCase):
+    def setUp(self):
+        super().setUp()
+        self.content = b"<p>\xc3\xbc\r\n</p>"
+        self.item = {"asset": "one.html", "id": "first", "sha256": hashlib.sha256(self.content).hexdigest()}
+        self.manifest["reports"] = [self.item]
+        self.qualification["reports"] = [self.item]
+
+    def test_candidate_restores_only_the_qualified_bytes_and_stage_retries_without_the_upload(self):
+        # Arrange
+        packages = self.reports / "packages"
+        packages.mkdir()
+        handoff = self.reports / "handoff"
+        candidate = handoff / "candidate"
+        environment = {**self.environment, "GITHUB_REF": self.manifest["sourceRef"]}
+        probes = self.reports / "probes.json"
+        probes.write_bytes(b"{}")
+        bundle = self.directory / reports.BUNDLE
+        bundle.write_text(json.dumps({"one.html": reports.encode(self.content)}), encoding="ascii")
+
+        # WHY: Run both handoffs and a retry in order. Only the unrelated
+        # package, policy and attestation lookups are replaced in this test.
+        with mock.patch.object(publication, "observe_authority", return_value={"policy": {}}), \
+                mock.patch.object(publication, "require_release_workflow"), \
+                mock.patch.object(publication.policies, "select_line"), \
+                mock.patch.object(publication, "check_packages", return_value=([], [])), \
+                mock.patch.object(publication.nuget, "availability", return_value=[]), \
+                mock.patch.object(publication, "require_validated_archives"), \
+                mock.patch.object(publication, "run_qualification", return_value=self.qualification), \
+                mock.patch.object(publication, "release_notes", return_value="notes"):
+            # Act
+            manifest = publication.candidate(None, environment, self.root, version=VERSION, directory=packages,
+                                             probes=probes, output=candidate, evidence=self.directory)
+            publication.write_evidence_handoff(manifest, candidate, handoff / "evidence-handoff" / "evidence.json")
+            bundle.unlink()
+            first = self.reports / "first"
+            retry = self.reports / "retry"
+            publication.assemble_candidate(handoff, packages, first)
+            names = publication.assemble_candidate(handoff, packages, retry)
+
+        # Assert
+        self.assertEqual(self.qualification["reports"], manifest["reports"])
+        self.assertIn("one.html", names)
+        self.assertEqual(self.content, (retry / "one.html").read_bytes())
+        self.assertEqual({name: (first / name).read_bytes() for name in names},
+                         {name: (retry / name).read_bytes() for name in names})
+
+    def test_stage_resumes_without_overwriting_an_uploaded_report(self):
+        # Arrange
+        (self.directory / "one.html").write_bytes(self.content)
+        (self.directory / publication.NOTES).write_bytes(b"notes")
+        (self.directory / publication.PROBES).write_bytes(b"{}")
+        self.manifest.update(notesSha256=hashlib.sha256(b"notes").hexdigest(),
+                             probesSha256=hashlib.sha256(b"{}").hexdigest())
+        (self.directory / publication.CANDIDATE).write_text(json.dumps(self.manifest), encoding="ascii")
+
+        tag = self.manifest["tag"]
+        release = {"id": 8, "draft": True, "name": tag, "tag_name": tag, "body": "notes", "prerelease": True}
+        asset = {"id": 9, "name": "one.html", "state": "uploaded", "digest": "sha256:" + self.item["sha256"]}
+        api = mock.Mock()
+        api.request.side_effect = [[release], [asset]]
+
+        # Act
+        with mock.patch.object(publication, "run") as upload:
+            result = publication.stage(api, self.manifest["repository"], self.directory)
+
+        # Assert
+        self.assertNotIn("one.html", result["uploaded"])
+        self.assertEqual(publication.CANDIDATE, result["uploaded"][-1])
+        self.assertFalse(any("one.html" in str(call) for call in upload.call_args_list))
+
+    def test_report_handoff_rejects_a_changed_byte_before_writing(self):
+        # Arrange
+        path = self.directory / reports.BUNDLE
+        changed = reports.encode(self.content[:-1] + b"!")
+        path.write_text(json.dumps({"one.html": changed}), encoding="ascii")
+
+        # Act
+        with self.assertRaises(reports.ReportError) as raised:
+            reports.unpack(path, publication.bound_reports(self.manifest), self.directory)
+
+        # Assert
+        self.assertIn("one.html differs", str(raised.exception))
+        self.assertFalse((self.directory / "one.html").exists())
+
+    def test_id_substitution_with_the_same_digest_fails(self):
+        # Arrange
+        self.manifest["reports"] = [{**self.item, "id": "other"}]
+
+        # Act
+        message = self.failure()
+
+        # Assert
+        self.assertIn("differ from the qualified reports", message)
+
+    def test_report_cannot_replace_an_existing_asset(self):
+        # Arrange
+        self.manifest["sboms"]["one.html"] = {"sha256": "0" * 64}
+
+        # Act
+        with self.assertRaises(publication.PublicationError) as raised:
+            publication.expected_assets(self.manifest)
+
+        # Assert
+        self.assertIn("collides", str(raised.exception))
+
+    def test_conflicting_qualifications_fail_in_either_order(self):
+        predicate = {"commit": self.manifest["commit"], "version": VERSION, "snapshot": {"qualificationOnly": False}}
+        rows = [{"runId": 10, "attempt": 2, "predicate": item}
+                for item in (predicate, {**predicate, **self.qualification})]
+
+        for order in (rows, rows[::-1]):
+            with self.subTest(first_has_reports="reports" in order[0]["predicate"]):
+                # Arrange
+                verify = mock.Mock(return_value=order)
+
+                # Act
+                with self.assertRaises(publication.PublicationError) as raised:
+                    publication.run_qualification(self.manifest, 10, 2, verify=verify)
+
+                # Assert
+                self.assertIn("Conflicting report bindings", str(raised.exception))

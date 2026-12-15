@@ -213,6 +213,17 @@ def write(stage: Path, catalog: dict) -> list[str]:
         (target / f"{name}.md").write_text(page(title, view, catalog, summary), encoding="utf-8")
         lines += [f"- name: {json.dumps(title)}", f"  href: {name}.md"]
 
+    if catalog.get("reports"):
+        # WHY: Only the index goes through Markdown. The title is text inside
+        # an HTML block and the links stay relative to the project Pages path.
+        # https://spec.commonmark.org/0.31.2/#html-blocks
+        links = "".join(f'<li><a href="reports/{item["id"]}/index.html">{html.escape(item["title"])}</a></li>'
+                        for item in catalog["reports"])
+        index = (f'# Reports\n\nRelease {catalog["documentationTag"]}. These reports are not gate results.\n\n'
+                 f'<ul>{links}</ul>\n')
+        (target / "reports.md").write_text(index, encoding="utf-8")
+        lines += ["- name: Reports", "  href: reports.md"]
+
     (target / "toc.yml").write_text("\n".join(lines) + "\n", encoding="utf-8")
     for name, content in badges(catalog).items():
         (target / "badges").mkdir(exist_ok=True)
@@ -228,6 +239,9 @@ def write(stage: Path, catalog: dict) -> list[str]:
     config = json.loads(path.read_text(encoding="utf-8"))
     config["build"]["content"].append({"files": ["quality/*.md", "quality/toc.yml"]})
     config["build"]["resource"].append({"files": ["quality/data/**", "quality/assets/**", "quality/badges/**"]})
+    if catalog.get("reports"):
+        config["build"]["resource"].append({"files": ["quality/reports/*/index.html"]})
+
     path.write_text(json.dumps(config, indent=2) + "\n", encoding="utf-8")
     toc = stage / "toc.yml"
     toc.write_text(toc.read_text(encoding="utf-8") + "- name: Quality\n  href: quality/\n", encoding="utf-8")

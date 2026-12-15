@@ -11,9 +11,10 @@ description: >-
 # it. An action does not change the job's token: actions request it through the job's ACTIONS_ID_TOKEN_REQUEST_URL,
 # and NuGet/login, itself an action of another repository, publishes MySql, SafeMigrations and NestedSet that way.
 # The caller's job sets environment, permissions, concurrency and timeout, which an action cannot set; the README's
-# publish job gives each with its reason. nuget.org compares the token's workflow file and environment with the
-# Trusted Publishing policy; the tools check the run's release workflow and the environment's settings, and request
-# no token of their own. https://learn.microsoft.com/nuget/nuget-org/trusted-publishing
+# publish job gives each with its reason. nuget.org checks the workflow file and, if its Trusted Publishing policy
+# names an environment, the token's environment claim. The tools check the run's release workflow and the configured
+# environment's settings and request no token of their own.
+# https://learn.microsoft.com/en-us/nuget/nuget-org/trusted-publishing#required-token-claims
 # https://github.com/NuGet/NuGetGallery/blob/main/src/NuGetGallery.Services/Authentication/Federated/GitHubTokenPolicyValidator.cs
 # https://docs.github.com/en/actions/reference/security/oidc
 #

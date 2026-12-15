@@ -8,12 +8,11 @@ A release without evidence is a gap, never an error.
 from __future__ import annotations
 
 import hashlib
-import json
 import tempfile
 from pathlib import Path
 
 from tools.coverage import coverage, evidence
-from tools.quality_dashboard import quality, runs
+from tools.quality_dashboard import quality, reports, runs
 from tools.release_lines import artifacts, attestation
 from tools.release_lines import policy as policies
 from tools.release_lines.github import GitHubError
@@ -70,12 +69,13 @@ class _Order:
     def __init__(self, version: str):
         self.version = version
 
-    def __lt__(self, other: "_Order") -> bool:
+    def __lt__(self, other: _Order) -> bool:
         return policies.compare_versions(self.version, other.version) < 0
 
 
 def read_evidence(api, repository: str, release: dict, *, verify=attestation.verify,
-                  download=publication.asset_bytes, artifact=artifacts.content) -> dict | None:
+                  download=publication.asset_bytes, artifact=artifacts.content, keep_reports: bool = False,
+                  baseline_only: bool = False) -> dict | None:
     """Return the verified evidence documents of a release, or None when it published none."""
     assets = publication.release_assets(api, repository, release)
     if publication.CANDIDATE not in assets:
@@ -83,19 +83,25 @@ def read_evidence(api, repository: str, release: dict, *, verify=attestation.ver
 
     data = download(repository, assets[publication.CANDIDATE])
     try:
-        manifest = json.loads(data)
-    except ValueError as error:
+        manifest = coverage.decode(data, publication.CANDIDATE, limit=publication.MAX_MANIFEST_BYTES)
+    except coverage.CoverageError as error:
         raise CatalogError(f"{release['tag']}: candidate.json is not valid JSON.") from error
 
     # WHY: Releases from before the evidence existed, and releases of a repository without a dashboard, have a
     # manifest without the field. They stay a gap in the history; nothing is added to an immutable release.
+    if isinstance(manifest, dict) and "reports" in manifest and not manifest.get("evidence"):
+        raise CatalogError("The release declares reports without dashboard evidence.")
+
     if not isinstance(manifest, dict) or not manifest.get("evidence"):
         return None
 
     try:
         with tempfile.TemporaryDirectory(prefix="release-evidence-") as directory:
             root = Path(directory)
-            (root / publication.CANDIDATE).write_bytes(data)
+            path = root / publication.CANDIDATE
+            path.write_bytes(data)
+            publication.require_schema_version(manifest, path)
+
             if (manifest.get("repository"), manifest.get("tag")) != (repository, release["tag"]):
                 raise CatalogError("candidate.json belongs to another release.")
 
@@ -103,14 +109,29 @@ def read_evidence(api, repository: str, release: dict, *, verify=attestation.ver
             # manifest after checking those digests against the attested qualification. Verifying that
             # provenance for the manifest's own commit and line therefore binds the evidence to the
             # qualification; a digest reported by the release API alone would not.
-            origins = verify(root / publication.CANDIDATE, repository, attestation.SLSA_PROVENANCE,
+            origins = verify(path, repository, attestation.SLSA_PROVENANCE,
                              source_digest=manifest["commit"], source_ref=manifest["sourceRef"])
-            for name, digest in publication.expected_assets(manifest).items():
-                if name not in quality.ASSETS:
+
+            # WHY: The coverage baseline needs only the two evidence files.
+            # An unrelated HTML download must never gate a later qualification.
+            # Pages checks the full delivery, including reports hidden by settings.
+            checked = dict(manifest)
+            if baseline_only:
+                checked.pop("reports", None)
+
+            report_files = publication.bound_reports(checked)
+            if report_files and not origins:
+                raise CatalogError("Missing candidate provenance for reports.")
+
+            for name, digest in publication.expected_assets(checked).items():
+                if name not in quality.ASSETS and name not in report_files:
                     continue
 
                 if name not in assets:
                     raise CatalogError(f"The asset {name} is missing.")
+
+                if name in report_files and not 0 < assets[name].get("size", 0) <= reports.MAX_BYTES:
+                    raise CatalogError(f"Invalid report size for {name}.")
 
                 content = download(repository, assets[name])
                 if hashlib.sha256(content).hexdigest() != digest:
@@ -118,17 +139,24 @@ def read_evidence(api, repository: str, release: dict, *, verify=attestation.ver
 
                 (root / name).write_bytes(content)
 
-            publication.require_evidence(manifest, {"evidence": manifest["evidence"]}, root)
+            # WHY: Compare both directions. An older candidate workflow could
+            # omit reports that a newer qualification declared for this run.
+            qualified = {}
+            if not baseline_only and origins:
+                origin = attestation.latest(origins)
+                qualified = publication.run_qualification(manifest, origin["runId"], origin["attempt"], verify=verify)
+
+            binding = qualified if report_files or "reports" in qualified else {"evidence": manifest["evidence"]}
+            publication.require_evidence(checked, binding, root)
+
+            documents = {name: (root / name).read_bytes() for name in report_files} if keep_reports else {}
+
             # WHY: The evidence holds one sum per test project. The runs come from the attested qualification of
             # the candidate's own run, which records them since 0.9.0, and otherwise from the result files of
             # that run while they exist; the sum is shown when neither has them.
             report, kept = quality.parse((root / quality.QUALITY_ASSET).read_bytes()), None
             if artifact is not None:
-                recorded = None
-                if origins:
-                    origin = attestation.latest(origins)
-                    recorded = runs.attested(report, publication.run_qualification(
-                        manifest, origin["runId"], origin["attempt"], verify=verify))
+                recorded = runs.attested(report, qualified) if qualified else None
 
                 report, kept = (recorded, None) if recorded is not None else runs.recover(
                     api, repository, report, download=artifact)
@@ -138,7 +166,7 @@ def read_evidence(api, repository: str, release: dict, *, verify=attestation.ver
 
             return {"manifest": manifest, "manifestSha256": hashlib.sha256(data).hexdigest(),
                     "coverage": evidence.parse((root / quality.COVERAGE_ASSET).read_bytes()),
-                    "quality": report}
+                    "quality": report, "reports": documents}
     except (CatalogError, publication.PublicationError, GitHubError, coverage.CoverageError, KeyError) as error:
         # WHY: A release that names evidence must have it. An unverifiable file is reported and stops the build,
         # so the published site is kept instead of showing the release as if it had never measured anything.
@@ -162,7 +190,8 @@ def find_baseline(api, repository: str, version: str, line: str, *, verify=attes
              if policies.compare_versions(release["version"], version) < 0]
     for release in reversed(lower):
         # WHY: A baseline is compared by its coverage alone, so the result files of its run are not read.
-        found = read_evidence(api, repository, release, verify=verify, download=download, artifact=None)
+        found = read_evidence(api, repository, release, verify=verify, download=download, artifact=None,
+                              baseline_only=True)
         if found is not None and found["quality"]["identity"]["releaseLine"] == line:
             return {**release, "evidence": found}
 
@@ -170,11 +199,12 @@ def find_baseline(api, repository: str, version: str, line: str, *, verify=attes
 
 
 def build(api, repository: str, *, verify=attestation.verify, download=publication.asset_bytes,
-          artifact=artifacts.content) -> list[dict]:
+          artifact=artifacts.content, documentation_tag: str | None = None) -> list[dict]:
     """Return every published release, lowest version first, each with its verified evidence or None."""
     entries = []
     for release in published(api, repository):
         entries.append({**release, "evidence": read_evidence(api, repository, release, verify=verify,
-                                                             download=download, artifact=artifact)})
+                                                             download=download, artifact=artifact,
+                                                             keep_reports=release["tag"] == documentation_tag)})
 
     return entries

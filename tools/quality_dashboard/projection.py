@@ -12,7 +12,7 @@ import subprocess
 from pathlib import Path
 
 from tools.coverage import evidence
-from tools.quality_dashboard import comparison
+from tools.quality_dashboard import comparison, report_pages
 
 # WHY: A tag becomes a file name below data/releases; only the characters of a canonical version are let through,
 # so a tag can never name another directory.
@@ -169,6 +169,10 @@ def write(output: Path, repository: str, entries: list[dict], settings: dict, *,
     catalog = {"schemaVersion": 1, "kind": "doka.dashboard.catalog", "repository": repository,
                "documentationTag": documentation_tag, "sourceText": settings["publishSourceText"],
                "releases": [release_entry(entry) for entry in shown]}
+    pages = report_pages.write(output.parent / "reports", shown, settings.get("reports", []), documentation_tag)
+    if pages:
+        catalog["reports"] = pages
+
     write_json(output / "catalog.json", catalog)
     for entry in shown:
         if entry["evidence"] is None:
