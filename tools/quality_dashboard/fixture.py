@@ -39,6 +39,7 @@ def _coverage(version: str, commit: str, shape: dict[str, dict[str, list[tuple[i
                      "runAttempt": 1, "context": "release-candidate", "releaseVersion": version,
                      "measuredAt": "2026-12-01T00:00:00Z"},
         "measurement": {"aggregation": evidence.AGGREGATION, "scope": "policy-assemblies",
+                        "criticalClasses": evidence.CRITICAL_CLASSES,
                         "reports": [{"file": "unit.cobertura.xml", "sha256": "a" * 64}]},
         "policy": {"sha256": "b" * 64, "snapshot": policy, "shippedAssemblies": sorted(shape)},
         "sources": sources, "assemblies": assemblies,

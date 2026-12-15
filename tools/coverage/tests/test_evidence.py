@@ -244,6 +244,63 @@ class ParseTests(EvidenceTestCase):
         # Assert
         self.assertIn("The status of Doka.Core.Thing differs from the gate", message)
 
+    def generated(self):
+        """Return evidence whose critical class has one covered line of its own and one missed async line."""
+        own = report([(1, 1, 0, 0)], source=f"{self.root.as_posix()}/src/Core/Thing.cs")
+        (self.reports / "own.cobertura.xml").write_text(own, encoding="utf-8")
+        compiled = report([(2, 0, 0, 0)], source=f"{self.root.as_posix()}/src/Core/Thing.cs",
+                          class_name="Doka.Core.Thing/&lt;RunAsync&gt;d__2")
+        (self.reports / "async.cobertura.xml").write_text(compiled, encoding="utf-8")
+        return self.document(lines=((1, 1, 0, 0),),
+                             value=policy(line=50, branch=None, critical=[("Doka.Core.Thing", 50)]))
+
+    def test_evidence_names_the_critical_class_rule_and_counts_generated_classes(self):
+        # Arrange
+        document = self.generated()
+
+        # Act
+        parsed = evidence.parse(evidence.serialize(document))
+
+        # Assert
+        self.assertEqual(("with-generated-classes-v1", {"covered": 1, "total": 2}),
+                         (parsed["measurement"]["criticalClasses"], parsed["evaluation"]["findings"][1]["lines"]))
+
+    def test_evidence_without_the_rule_is_replayed_with_the_own_lines_of_a_critical_class(self):
+        # Arrange
+        document = self.generated()
+        del document["measurement"]["criticalClasses"]
+        document["evaluation"]["findings"][1]["lines"] = {"covered": 1, "total": 1}
+
+        # Act
+        parsed = evidence.parse(evidence.serialize(document))
+
+        # Assert
+        self.assertEqual({"covered": 1, "total": 1}, parsed["evaluation"]["findings"][1]["lines"])
+
+    def test_evidence_counted_by_the_other_rule_fails(self):
+        # Arrange
+        document = self.generated()
+        del document["measurement"]["criticalClasses"]
+
+        # Act
+        message = self.failure(document)
+
+        # Assert
+        self.assertIn("The finding of Doka.Core.Thing differs from the measured lines.", message)
+
+    def test_evidence_with_an_unknown_critical_class_rule_fails(self):
+        for rule in (None, "with-generated-classes-v2"):
+            with self.subTest(rule=rule):
+                # Arrange
+                document = self.generated()
+                document["measurement"]["criticalClasses"] = rule
+
+                # Act
+                message = self.failure(document)
+
+                # Assert
+                self.assertIn("unknown aggregation, scope or critical class rule", message)
+
     def test_exact_floors_pass_for_an_earlier_release_attempt(self):
         # Arrange
         value = policy(line=50, branch=None, critical=[("Doka.Core.Thing", 50)])

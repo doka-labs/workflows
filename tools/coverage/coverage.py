@@ -223,6 +223,16 @@ def protect(policy: dict, base: dict | None) -> dict:
     return result
 
 
+def in_class(measured: str, name: str, *, generated: bool = True) -> bool:
+    """Return whether a class of the reports is the named class or, with generated, compiled from its code."""
+    # WHY: The compiler moves the body of an async method or an iterator into a nested class of its own, which the
+    # reports list as Calc/<LaterAsync>d__2 (coverlet) or Calc.<LaterAsync>d__2 (Microsoft.CodeCoverage). Without
+    # them a critical class passes its floor while its async code is untested. "<" cannot occur in a C# identifier,
+    # so neither a nested class of the source nor its own generated classes match.
+    # https://learn.microsoft.com/dotnet/csharp/language-reference/language-specification/lexical-structure
+    return measured == name or generated and measured.startswith((f"{name}/<", f"{name}.<"))
+
+
 def retain(policy: dict, base: dict | None, merged: dict[str, dict[tuple[str, str, int], Line]]) -> dict:
     """Return the policy with every entry of the base branch that the pull request dropped but still measures."""
     if base is None:
@@ -240,7 +250,7 @@ def retain(policy: dict, base: dict | None, merged: dict[str, dict[tuple[str, st
 
     classes = {(entry["assembly"], entry["name"]) for entry in result["criticalClasses"]}
     for entry in base["criticalClasses"]:
-        measured = any(name == entry["name"] for _, name, _ in merged.get(entry["assembly"], {}))
+        measured = any(in_class(name, entry["name"]) for _, name, _ in merged.get(entry["assembly"], {}))
         if (entry["assembly"], entry["name"]) not in classes and entry["assembly"] in names and measured:
             result["criticalClasses"].append(copy.deepcopy(entry))
 
@@ -418,8 +428,13 @@ def measure(label: str, lines: list[Line], line_floor: float, branch_floor: floa
             f"({branch_percent:.2f}%)"), errors
 
 
-def evaluate(merged: dict[str, dict[tuple[str, str, int], Line]], policy: dict, shipped: list[str]) -> dict:
-    """Check all thresholds and return the summary lines and one finding per assembly and critical class."""
+def evaluate(merged: dict[str, dict[tuple[str, str, int], Line]], policy: dict, shipped: list[str], *,
+             generated: bool = True) -> dict:
+    """Check all thresholds and return the summary lines and one finding per assembly and critical class.
+
+    Without generated, a critical class counts only the lines reported under its own name, as the gate did before
+    it included the classes compiled from the class's async methods and iterators.
+    """
     names = {entry["name"] for entry in policy["assemblies"]}
     unmeasured = sorted(set(shipped) - names)
     if unmeasured:
@@ -446,7 +461,7 @@ def evaluate(merged: dict[str, dict[tuple[str, str, int], Line]], policy: dict, 
 
     for entry in policy["criticalClasses"]:
         lines = [line for (source, name, number), line in merged.get(entry["assembly"], {}).items()
-                 if name == entry["name"]]
+                 if in_class(name, entry["name"], generated=generated)]
         if not lines:
             finding("COVERAGE_CLASS_THRESHOLD", entry, entry["name"], lines,
                     [f"The reports have no class {entry['name']}."])

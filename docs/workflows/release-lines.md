@@ -195,6 +195,9 @@ The gate writes `coverage-evidence.json` and uploads it as the artifact named
 by its output `evidence-artifact`: the identity of the measured commit and
 run, the digest of every report, the policy it enforced, every measured line
 of the policy's assemblies and one finding per assembly and critical class.
+`measurement.criticalClasses` names the rule that assigns generated classes to
+a critical class; evidence without it, written before 0.12.0, counted only the
+lines under the class's own name and stays valid.
 A failed gate uploads its evidence too; an invalid report or policy writes
 none. Sources that are not regular files of the measured commit keep their
 lines without the path the runner reported. In a release run, pass the
@@ -212,9 +215,10 @@ tool only:
 | coverlet.MTP | Microsoft Testing Platform | `coverage.cobertura.261126103325198.xml`, with `--coverlet-file-prefix integration-mariadb` `integration-mariadb.coverage.cobertura.261126132205055.xml` | `Probe.Lib.Calc/Nested` | 4/8 |
 | Microsoft.CodeCoverage (`Format=cobertura`) | VSTest | `runner_host_2026-11-26.11_33_22.cobertura.xml` | `Probe.Lib.Calc.Nested` | 2/6 |
 
-- A critical class is matched by its exact name and counts only its own
-  lines. Nested classes and async methods are separate classes in the report,
-  for example `Probe.Lib.Calc/<LaterAsync>d__2`, and need their own entry.
+- A critical class counts its own lines and those of the classes that the
+  compiler generates from its async methods and iterators, for example
+  `Probe.Lib.Calc/<LaterAsync>d__2`. Nested classes of the source, such as
+  `Probe.Lib.Calc/Nested`, are separate and need their own entry.
 - A change of the coverage tool can change the measured branches. Check the
   thresholds against a report of the new tool in the same pull request.
 - Coverage resolves file names against their report source roots and maps

@@ -13,6 +13,20 @@ entries stay under Unreleased.
 
 ## [Unreleased]
 
+### Changed
+
+- A critical class of `.github/coverage-policy.json` now also counts the
+  classes that the compiler generates from its async methods and iterators,
+  for example `Calc/<LaterAsync>d__2`. Assembly values do not change. A
+  critical class can fall below its floor, or need a branch floor instead of
+  `null`, once its async code counts; check the floors when updating the pin.
+- `coverage-evidence.json` names this rule in `measurement.criticalClasses`.
+  Evidence of earlier releases stays valid and is checked by the earlier
+  rule. Earlier readers reject the new field, so update the workflow and
+  publication action pins together.
+- The quality dashboard also marks the generated classes of a critical class
+  as critical.
+
 ## [0.11.0] - 2026-12-15
 
 ### Added
