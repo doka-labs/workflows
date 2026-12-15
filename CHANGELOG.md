@@ -13,6 +13,12 @@ entries stay under Unreleased.
 
 ## [Unreleased]
 
+### Added
+
+- Release Qualification accepts optional `quality-reports` from a product job.
+  The candidate binds the HTML files to the release. Quality can display
+  selected reports of the documentation release in sandboxed pages.
+
 ### Fixed
 
 - Change Scope keeps removed and renamed MSBuild inputs in the full check,

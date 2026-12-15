@@ -16,16 +16,16 @@ import re
 import subprocess
 import tempfile
 import time
-import xml.etree.ElementTree as ElementTree
 from pathlib import Path
+from xml.etree import ElementTree
 
 from tools.change_scope import scope as change_scope
 from tools.coverage import coverage
 from tools.coverage import evidence as coverage_evidence
 from tools.dependency_audit.audit import source_projects
 from tools.quality_dashboard import config as dashboard
-from tools.quality_dashboard import quality
-from tools.release_lines import attestation
+from tools.quality_dashboard import quality, reports
+from tools.release_lines import attestation, report_delivery
 from tools.release_lines import policy as policies
 from tools.release_lines.github import GitHubError
 
@@ -77,11 +77,12 @@ def workflow_path(environment: dict) -> str:
     return match[2]
 
 
-def run_jobs(api, repository: str, run_id: str) -> list[dict]:
-    """List the jobs of the latest attempt of a run."""
+def run_jobs(api, repository: str, run_id: str, *, attempt: str | None = None) -> list[dict]:
+    """List jobs of a specific producer attempt or the latest gate jobs."""
+    route = f"attempts/{attempt}/jobs?" if attempt else "jobs?filter=latest&"
     jobs = []
     for page in range(1, 102):
-        response = api.request(f"repos/{repository}/actions/runs/{run_id}/jobs?filter=latest&per_page=100&page={page}")
+        response = api.request(f"repos/{repository}/actions/runs/{run_id}/{route}per_page=100&page={page}")
         entries = response.get("jobs") if isinstance(response, dict) else None
         if not isinstance(entries, list):
             raise QualificationError("The job listing of this run is invalid.")
@@ -635,6 +636,19 @@ def qualify(api, environment: dict, root: Path, *, version: str, qualification_o
         predicate["evidence"] = write_evidence(output, coverage_path, document, digest, environment,
                                                snapshot=snapshot, gates=gates, tests=tests, regression=regression,
                                                now=time.time() if now is None else now)
+
+    if environment.get("QUALITY_REPORTS"):
+        if coverage_path is None:
+            raise QualificationError("Quality reports require coverage evidence.")
+
+        try:
+            delivery = report_delivery.parse(environment["QUALITY_REPORTS"])
+            jobs = run_jobs(api, repository, environment["GITHUB_RUN_ID"], attempt=delivery["attempt"])
+            predicate["reports"] = report_delivery.collect(api, environment, version, delivery, jobs,
+                                                            output / "evidence")
+            predicate["reportProducer"] = {key: value for key, value in delivery.items() if key != "reports"}
+        except reports.ReportError as error:
+            raise QualificationError(str(error)) from error
 
     attestation.write_predicate(output / "snapshot.json", snapshot)
     attestation.write_predicate(output / "qualification.json", predicate)

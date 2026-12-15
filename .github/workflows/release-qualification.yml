@@ -38,6 +38,12 @@ on:
           coverage-gate.yml; required when .github/quality-dashboard.json enables the dashboard.
         type: string
         default: ''
+      quality-reports:
+        description: >-
+          Optional JSON declaration of HTML reports and the producer job's upload outputs.
+          See docs/workflows/releases.md for the required fields.
+        type: string
+        default: ''
       runs-on:
         description: GitHub-hosted Linux runner label for the qualification job.
         type: string
@@ -154,6 +160,7 @@ jobs:
           VERSION: ${{ inputs.version }}
           QUALIFICATION_ONLY: ${{ inputs.qualification-only }}
           PACK_CONFIGURATION: ${{ inputs.pack-configuration }}
+          QUALITY_REPORTS: ${{ inputs.quality-reports }}
           COVERAGE_EVIDENCE_ARTIFACT: ${{ inputs.coverage-evidence-artifact }}
           # WHY: The qualification accepts only evidence measured by the tools of this workflow's own commit, the
           # values the coverage gate wrote into it.
@@ -199,6 +206,9 @@ jobs:
           CHECK_RUN: ${{ job.check_run_id }}
         run: echo "name=quality-qualified-evidence-$ATTEMPT-$CHECK_RUN" >> "$GITHUB_OUTPUT"
 
+      # WHY: A fixed JSON bundle keeps this upload limited to named evidence files.
+      # The candidate requires the bundle exactly when the predicate binds reports.
+      # See tools/repository_checks/artifact_uploads.py and tools/quality_dashboard/reports.py.
       - name: Hand the qualified evidence to the candidate job
         if: steps.qualify.outputs.evidence == 'true'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -207,4 +217,5 @@ jobs:
           path: |
             ${{ runner.temp }}/qualification/evidence/coverage-evidence.json
             ${{ runner.temp }}/qualification/evidence/quality-evidence.json
+            ${{ runner.temp }}/qualification/evidence/reports.json
           if-no-files-found: error

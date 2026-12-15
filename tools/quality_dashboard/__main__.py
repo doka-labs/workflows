@@ -188,6 +188,19 @@ def verify_site(directory: Path) -> str:
                                                         "vendor/LICENSE", "vendor/NOTICE")]
     required += [quality / "badges" / name for name in ("line-coverage.svg", "branch-coverage.svg",
                                                         "quality-gate.svg", site.ICON_LICENSE)]
+    expected = {quality / "reports" / item["id"] / "index.html": item["sha256"]
+                for item in data.get("reports", [])}
+
+    # WHY: DocFX copies wrappers as resources. Verify the copied bytes and
+    # reject stray files, especially directly addressable unsandboxed HTML.
+    actual = {path for path in (quality / "reports").rglob("*") if path.is_file()}
+    if actual != expected.keys() or any(hashlib.sha256(path.read_bytes()).hexdigest() != expected[path]
+                                        for path in actual):
+        raise projection.ProjectionError("The built report pages differ from the selected wrappers.")
+
+    if expected:
+        required.append(quality / "reports.html")
+
     for release in data["releases"]:
         if release["evidence"] == "available":
             summary = quality / "data" / "releases" / f"{release['tag']}.json"
@@ -264,7 +277,7 @@ def main(argv: list[str] | None = None) -> int:
 
                 return 0
 
-            entries = catalog.build(api, args.repository)
+            entries = catalog.build(api, args.repository, documentation_tag=args.tag)
             if settings["publishSourceText"]:
                 fetch_commits(args.root.resolve(), entries)
 

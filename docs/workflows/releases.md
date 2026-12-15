@@ -295,7 +295,8 @@ in the same site:
 }
 ```
 
-Every field is required. `includePrereleases` adds pre-releases to the
+The four fields above are required. [Repository reports](#repository-reports) are optional.
+`includePrereleases` adds pre-releases to the
 history; `publishSourceText` publishes the text of the measured source files
 of each release, read from that release's commit, and belongs only in a
 public repository. The file holds presentation only: thresholds live in
@@ -454,3 +455,112 @@ the pinned DocFX archive.
 Set the repository's Pages source to GitHub Actions before the first release.
 The `github-pages` environment deploys only from the branches it allows; it
 allows the default branch, and no maintenance branch needs to be added.
+
+### Repository reports
+
+A product can contribute self-contained HTML to **Quality > Reports**.
+The product runs its own tests against the candidate, decides which failures
+block release and prepares public, reviewed output. The dashboard never
+interprets a report as a passed gate. Never include credentials, personal
+data, private logs or sensitive fixtures, even in hidden fields or scripts.
+The original HTML is a public release asset even if hidden from the site.
+
+Update the pins of qualification, candidate, publication tooling and Pages
+together **before** enabling reports, including the default branch and
+maintained release lines. Earlier settings readers reject the new field,
+and older candidate tools do not understand the new delivery. No change
+is needed for repositories that omit both options.
+
+#### Deliver reports in the release run
+
+Use the existing coverage evidence flow. Add a product job named
+`product-reports` that needs preflight, skips on resume and checks out
+the candidate. After generating and reviewing the reports, include this
+step in that job. Keep archive mode enabled and list only the individual
+files, in one directory. Do not upload nested archives.
+
+```yaml
+      - name: Upload public reports
+        id: upload
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: quality-reports-v${{ inputs.version }}-${{ github.run_attempt }}-${{ job.check_run_id }}
+          path: out/scim-compliance.html
+          if-no-files-found: error
+```
+
+Expose these outputs on the producer job. Take the attempt from that
+job because a partial rerun can reuse a successful earlier upload.
+
+```yaml
+    outputs:
+      artifact: ${{ steps.upload.outputs.artifact-id }}
+      digest: ${{ steps.upload.outputs.artifact-digest }}
+      attempt: ${{ github.run_attempt }}
+      check: ${{ job.check_run_id }}
+```
+
+Add `product-reports` to the existing qualification job's `needs` list
+and add this string to its `with` block. Keep the declaration here so
+missing outputs fail validation instead of disabling delivery.
+
+```yaml
+      quality-reports: >-
+        {"artifactId":"${{ needs.product-reports.outputs.artifact }}",
+         "digest":"${{ needs.product-reports.outputs.digest }}",
+         "attempt":"${{ needs.product-reports.outputs.attempt }}",
+         "checkRunId":"${{ needs.product-reports.outputs.check }}",
+         "reports":[{"id":"scim-compliance","asset":"scim-compliance.html"}]}
+```
+
+The optional input defaults to an empty string. A declaration requires
+one to eight unique IDs and filenames and an exact match to the archive.
+Use lowercase ASCII letters and digits, with single interior hyphens.
+IDs are at most 64 characters. Filenames are at most 128 characters
+including the required `.html` extension. Each file must be nonempty
+UTF-8, at most 4 MiB, with scripts, styles and data embedded.
+
+The [artifact API](https://docs.github.com/en/rest/actions/artifacts#get-an-artifact)
+identifies a run and commit. It does not identify the uploading job.
+The caller is trusted to forward the upload step's ID and digest directly
+through [job outputs](https://docs.github.com/en/actions/reference/workflows-and-actions/contexts#needs-context).
+Qualification checks the exact artifact, name, ZIP digest and successful
+[producer attempt](https://docs.github.com/en/rest/actions/workflow-jobs#list-jobs-for-a-workflow-run-attempt).
+The [qualification predicate](../predicates/release-qualification-v1.md)
+and `candidate.json` bind the ID, filename and SHA-256 of each file.
+The existing evidence handoff preserves the bytes across staging retries.
+A completed draft resumes from its assets. An expired upload before
+qualification requires rerunning its producer.
+
+#### Select reports for the site
+
+Add the optional `reports` array to the enabled schema 1 settings in
+`.github/quality-dashboard.json` on the default branch.
+
+```json
+{
+  "schemaVersion": 1,
+  "enabled": true,
+  "includePrereleases": true,
+  "publishSourceText": false,
+  "reports": [
+    {"id": "scim-compliance", "title": "SCIM 2.0 Compliance", "asset": "scim-compliance.html"}
+  ]
+}
+```
+
+Use distinct printable titles of up to 120 characters. Selection and order
+follow the array. Only matching ID and asset pairs of the documentation
+release appear. Older releases require no backfill. With no matches the
+menu entry disappears. The build verifies promised assets even when hidden.
+Missing or changed files stop deployment. The site can be rebuilt after
+Actions artifacts expire.
+
+The stable address is `quality/reports/scim-compliance/` under the project
+path. It shows the release and tested commit. Direct visits use the same
+[sandbox](https://html.spec.whatwg.org/multipage/iframe-embed-object.html#attr-iframe-sandbox)
+as navigation from the index. Pages serves no raw copy. Inline scripts
+can run, but cannot read the parent DOM or site storage. Preferences are
+in memory for the frame's lifetime. Fragment changes stay in the frame.
+External dependencies, fetch, forms and popups are blocked. Only publish
+trusted documents. Isolation does not sanitize their contents.

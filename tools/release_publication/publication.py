@@ -20,10 +20,14 @@ from urllib.parse import quote
 
 from tools.coverage import coverage
 from tools.coverage import evidence as coverage_evidence
-from tools.quality_dashboard import quality
+from tools.quality_dashboard import quality, reports
 from tools.release_lines import attestation, qualification
 from tools.release_lines import policy as policies
-from tools.release_lines.coordinator import observe_authority, protected_head, read_source
+from tools.release_lines.coordinator import (
+    observe_authority,
+    protected_head,
+    read_source,
+)
 from tools.release_lines.github import GitHubError
 from tools.release_publication import nuget, packages
 
@@ -330,15 +334,29 @@ def bound_evidence(qualification: dict) -> dict[str, str]:
     return dict(value)
 
 
+def bound_reports(document: dict) -> dict[str, str]:
+    """Validate report names before using them as paths, even on a resumed draft."""
+    try:
+        return reports.bindings(document)
+    except reports.ReportError as error:
+        raise PublicationError(str(error)) from error
+
+
 def require_evidence(manifest: dict, qualification: dict, directory: Path) -> None:
     """Require the candidate's evidence files to be the ones its qualification attested, for this candidate."""
     bound = bound_evidence(qualification)
     require(manifest.get("evidence", {}) == bound, "The evidence files of the candidate differ from the ones its "
                                                     "qualification attested.")
+    # WHY: Equal file digests alone would still allow swapping two report IDs.
+    # Require the complete mapping signed by qualification, including absence.
+    require(manifest.get("reports", []) == qualification.get("reports", []),
+            "The candidate reports differ from the qualified reports.")
+    report_files = bound_reports(manifest)
+
     if not bound:
         return
 
-    for name, digest in bound.items():
+    for name, digest in {**bound, **report_files}.items():
         require((directory / name).is_file() and not (directory / name).is_symlink()
                 and packages.sha256(directory / name) == digest, f"{name} differs from the qualified evidence.")
 
@@ -400,6 +418,7 @@ def candidate(api, environment: dict, root: Path, *, version: str, directory: Pa
                 "notesSha256": packages.sha256(output / NOTES), "probesSha256": packages.sha256(output / PROBES)}
     # WHY: The manifest names the evidence only when the qualification attested some, so the manifest of a
     # repository without a dashboard keeps the form every earlier reader expects.
+    report_files = bound_reports(qualification)
     bound = bound_evidence(qualification)
     if bound:
         require(evidence is not None, "The qualification attested evidence files; the candidate needs them.")
@@ -407,6 +426,15 @@ def candidate(api, environment: dict, root: Path, *, version: str, directory: Pa
         for name in bound:
             require((evidence / name).is_file(), f"The evidence file {name} is missing.")
             (output / name).write_bytes((evidence / name).read_bytes())
+
+        if report_files:
+            manifest["reports"] = qualification["reports"]
+            expected_assets(manifest)
+
+            try:
+                reports.unpack(evidence / reports.BUNDLE, report_files, output)
+            except reports.ReportError as error:
+                raise PublicationError(str(error)) from error
 
         require_evidence(manifest, qualification, output)
 
@@ -423,8 +451,13 @@ def write_evidence_handoff(manifest: dict, directory: Path, path: Path) -> None:
     # for every candidate, so the upload step names one fixed path whether or not the repository has evidence;
     # the evidence is ASCII JSON, so it travels as text like the SBOMs (write_sbom_handoff).
     files = {name: (directory / name).read_text(encoding="ascii") for name in manifest.get("evidence", {})}
+    document = {"schemaVersion": 1, "files": files}
+
+    if report_files := bound_reports(manifest):
+        document["reports"] = {name: reports.encode((directory / name).read_bytes()) for name in report_files}
+
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps({"schemaVersion": 1, "files": files}, sort_keys=True) + "\n", encoding="ascii")
+    path.write_text(json.dumps(document, sort_keys=True) + "\n", encoding="ascii")
 
 
 def write_sbom_handoff(manifest: dict, directory: Path, path: Path) -> None:
@@ -463,6 +496,7 @@ def assemble_candidate(handoff: Path, package_dir: Path, output: Path) -> list[s
     # packages come from the product's packages artifact, and each file must have the digest the attested
     # manifest names, so the stage uploads exactly the candidate the candidate job attested.
     manifest = read_release_document(handoff / "candidate" / CANDIDATE)
+    expected = expected_assets(manifest)
 
     output.mkdir(parents=True, exist_ok=True)
     for name in (CANDIDATE, NOTES, PROBES):
@@ -488,7 +522,13 @@ def assemble_candidate(handoff: Path, package_dir: Path, output: Path) -> list[s
             require(isinstance(files.get(name), str), f"The evidence handoff has no {name}.")
             (output / name).write_text(files[name], encoding="ascii")
 
-    expected = expected_assets(manifest)
+        # WHY: Stage has no dependency on the producer job or its retention.
+        # A retry reconstructs only the bytes the candidate job verified.
+        try:
+            reports.restore(document.get("reports", {}), bound_reports(manifest), output)
+        except reports.ReportError as error:
+            raise PublicationError(str(error)) from error
+
     changed = sorted(name for name, digest in expected.items() if packages.sha256(output / name) != digest)
     require(not changed, f"The handoff does not hold the attested candidate: {', '.join(changed)}.")
     return sorted([*expected, CANDIDATE])
@@ -511,6 +551,11 @@ def expected_assets(manifest: dict) -> dict[str, str]:
     require(isinstance(evidence, dict) and (not evidence or set(evidence) == set(quality.ASSETS)),
             "The candidate manifest names its evidence files in an unknown form.")
     result.update(evidence)
+
+    report_files = bound_reports(manifest)
+    require(not result.keys() & report_files.keys(), "A report collides with another candidate asset.")
+    result.update(report_files)
+
     return result
 
 
@@ -674,7 +719,14 @@ def run_qualification(manifest: dict, run_id: int, attempt: int, *, verify=attes
 
     require(bool(qualified), f"No release qualification from candidate run {run_id} for "
                              f"{manifest['commit']} and {manifest['version']}.")
-    qualification = attestation.latest(qualified)["predicate"]
+    # WHY: Several qualification jobs can attest the same version in one
+    # attempt. REST ordering cannot decide whether a report was required.
+    # Older attempts can legitimately differ after a full rerun.
+    latest = attestation.latest(qualified)
+    qualification = latest["predicate"]
+    require(all(item["predicate"].get("reports") == qualification.get("reports")
+                for item in qualified if item["attempt"] == latest["attempt"]),
+            "Conflicting report bindings in the same qualification attempt.")
     require(qualification["snapshot"].get("qualificationOnly") is False,
             "A qualification-only candidate is never published.")
     return qualification
