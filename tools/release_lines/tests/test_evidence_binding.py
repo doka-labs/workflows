@@ -64,6 +64,19 @@ class ReadCoverageEvidenceTests(BindingTestCase):
         self.assertEqual((hashlib.sha256(path.read_bytes()).hexdigest(), "passed"),
                          (digest, document["evaluation"]["status"]))
 
+    def test_historical_rule_is_rejected_for_this_candidate_even_without_critical_classes(self):
+        # Arrange
+        path = self.evidence_file()
+        document = evidence.parse(path.read_bytes())
+        del document["measurement"]["criticalClasses"]
+        evidence.write(path, document)
+
+        # Act
+        message = self.failure(path)
+
+        # Assert
+        self.assertIn("measurement.criticalClasses", message)
+
     def test_evidence_of_another_run_fails(self):
         # Arrange
         path = self.evidence_file()

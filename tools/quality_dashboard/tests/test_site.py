@@ -63,6 +63,28 @@ class ProjectionTests(StageTestCase):
                          ({name: release["lines"][name] for name in ("covered", "total")},
                           release["lines"]["percent"]))
 
+    def test_generated_classes_of_a_critical_class_are_marked_by_the_rule_of_the_evidence(self):
+        shape = {"Doka.Core": {name: [(1, True, 0, 0)] for name in (
+            "Doka.Core.Thing", "Doka.Core.Thing/<RunAsync>d__2", "Doka.Core.Thing/Nested")}}
+        for rule, expected in ((True, ["Doka.Core.Thing", "Doka.Core.Thing/<RunAsync>d__2"]),
+                               (False, ["Doka.Core.Thing"])):
+            with self.subTest(rule=rule):
+                # Arrange
+                entry = fixture.entry("1.0.0", shape)
+                measured = entry["evidence"]["coverage"]
+                measured["evaluation"]["findings"].append(
+                    {**measured["evaluation"]["findings"][0], "code": "COVERAGE_CLASS_THRESHOLD",
+                     "class": "Doka.Core.Thing"})
+                if not rule:
+                    del measured["measurement"]["criticalClasses"]
+
+                # Act
+                summary, _ = projection.release_summary(entry)
+
+                # Assert
+                self.assertEqual(expected, [item["name"] for item in summary["assemblies"][0]["classes"]
+                                            if item["critical"]])
+
     def test_counter_without_a_denominator_has_no_percentage(self):
         # Arrange
         counter = {"covered": 0, "total": 0}

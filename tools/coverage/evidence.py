@@ -24,6 +24,11 @@ KIND = "doka.coverage-evidence"
 # WHY: The merge rule of read_reports, named so a reader never adds up measurements merged by another rule: a line
 # is covered when any report executed it, and its branch counters are the maxima over the reports.
 AGGREGATION = "conservative-branch-max-v1"
+# WHY: The rule that assigns measured classes to a critical class (coverage.in_class). Evidence written before the
+# rule existed has no such field and counted only the lines under the class's own name. A published release keeps
+# its evidence, so a reader replays each document with the rule it was measured by. The field is separate from
+# aggregation because the assembly counters, which releases are compared by, are the same under both rules.
+CRITICAL_CLASSES = "with-generated-classes-v1"
 CONTEXTS = ("pull-request", "branch", "release-candidate")
 FIELDS = {"schemaVersion", "kind", "identity", "measurement", "policy", "sources", "assemblies", "evaluation",
           "patch"}
@@ -177,6 +182,7 @@ def build(merged: dict[str, dict[tuple[str, str, int], Line]], policy: dict, shi
         "schemaVersion": 1, "kind": KIND,
         "identity": identity(root, context, release_version, measured_at, environment=environment, run=run),
         "measurement": {"aggregation": AGGREGATION, "scope": "policy-assemblies",
+                        "criticalClasses": CRITICAL_CLASSES,
                         "reports": sorted(inventory, key=lambda item: item["file"])},
         # WHY: sha256 names the policy file of the measured checkout; snapshot is the policy the gate enforced,
         # which on a pull request carries the base branch's values (coverage.protect).
@@ -213,6 +219,11 @@ def write(path: Path, document: dict) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
+def counts_generated(document: dict) -> bool:
+    """Return whether the critical classes of an evidence document include their compiler-generated classes."""
+    return "criticalClasses" in document["measurement"]
+
+
 def _counter(value, label: str) -> dict:
     """Validate a covered/total counter."""
     require(isinstance(value, dict) and set(value) == {"covered", "total"}
@@ -229,9 +240,11 @@ def check(document) -> None:
     _check_identity(document["identity"])
 
     measurement = document["measurement"]
-    require(isinstance(measurement, dict) and set(measurement) == {"aggregation", "scope", "reports"}
-            and measurement["aggregation"] == AGGREGATION and measurement["scope"] == "policy-assemblies",
-            "measurement names an unknown aggregation or scope.")
+    require(isinstance(measurement, dict)
+            and set(measurement) - {"criticalClasses"} == {"aggregation", "scope", "reports"}
+            and measurement["aggregation"] == AGGREGATION and measurement["scope"] == "policy-assemblies"
+            and measurement.get("criticalClasses", CRITICAL_CLASSES) == CRITICAL_CLASSES,
+            "measurement names an unknown aggregation, scope or critical class rule.")
     reports = measurement["reports"]
     require(isinstance(reports, list) and reports and all(
         isinstance(item, dict) and set(item) == {"file", "sha256"} and isinstance(item["file"], str)
@@ -273,7 +286,8 @@ def check(document) -> None:
     # WHY: Matching counters and an empty problems list alone would let a missed floor pass. Replay the gate
     # against the recorded policy, preserving historical diagnostics even if their wording has since changed.
     # https://github.com/doka-labs/workflows/blob/v0.10.1/tools/coverage/coverage.py#L407-L445
-    expected = coverage.evaluate(measured, snapshot, policy["shippedAssemblies"])["findings"]
+    expected = coverage.evaluate(measured, snapshot, policy["shippedAssemblies"],
+                                 generated=counts_generated(document))["findings"]
     require(len(evaluation["findings"]) == len(expected), "evaluation needs one finding per policy entry.")
 
     for item, entry in zip(evaluation["findings"], expected):

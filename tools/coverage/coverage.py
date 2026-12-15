@@ -197,7 +197,7 @@ def base_thresholds(data: bytes | str) -> dict:
 
 
 def protect(policy: dict, base: dict | None) -> dict:
-    """Return the policy a pull request is held to: its own entries with the values the base branch declares."""
+    """Keep the base thresholds while allowing the first branch floor of a critical class."""
     # WHY: The first policy itself arrives through a pull request, as the first release policy does (check_pr_base
     # in tools/release_lines/policy.py); without a policy on the base branch there is nothing to hold it to.
     if base is None:
@@ -205,7 +205,7 @@ def protect(policy: dict, base: dict | None) -> dict:
 
     # WHY: The entries are the pull request's, so a change that adds a package or deletes a project can pass its own
     # check (package-check.yml of 0.7.0 used the packages of main and such a pull request could never pass). The
-    # values of an entry the base branch already has are the base branch's, so lowering a floor takes effect only
+    # numeric floors of an existing entry come from the base branch, so lowering a floor takes effect only
     # after the merge. regression is not replaced: only the release run of a merged commit reads it.
     result = copy.deepcopy(policy)
     result["evidenceMaxAgeSeconds"] = base["evidenceMaxAgeSeconds"]
@@ -215,12 +215,32 @@ def protect(policy: dict, base: dict | None) -> dict:
         entry.update(copy.deepcopy(assemblies.get(entry["name"], {})))
 
     for entry in result["criticalClasses"]:
-        entry.update(copy.deepcopy(classes.get((entry["assembly"], entry["name"]), {})))
+        previous = classes.get((entry["assembly"], entry["name"]))
+        if previous is None:
+            continue
+
+        # WHY: GraphCostExpansion`4 has 0 branches of its own and 12 in generated code. Keeping null would
+        # reject even 12/12 in the very pull request that starts counting them. Use its first positive floor
+        # immediately. measure() still rejects a missing floor on branches and a floor without branches.
+        # https://github.com/doka-labs/Doka.EntityFrameworkCore.Graph/releases/download/v10.0.0/coverage-evidence.json
+        entry["minimumLinePercent"] = previous["minimumLinePercent"]
+        if previous["minimumBranchPercent"] is not None:
+            entry["minimumBranchPercent"] = previous["minimumBranchPercent"]
 
     if "patch" in base:
         result["patch"] = copy.deepcopy(base["patch"])
 
     return result
+
+
+def in_class(measured: str, name: str, *, generated: bool = True) -> bool:
+    """Return whether a class of the reports is the named class or, with generated, compiled from its code."""
+    # WHY: The compiler moves the body of an async method or an iterator into a nested class of its own, which the
+    # reports list as Calc/<LaterAsync>d__2 (coverlet) or Calc.<LaterAsync>d__2 (Microsoft.CodeCoverage). Without
+    # them a critical class passes its floor while its async code is untested. "<" cannot occur in a C# identifier,
+    # so neither a nested class of the source nor its own generated classes match.
+    # https://learn.microsoft.com/dotnet/csharp/language-reference/language-specification/lexical-structure
+    return measured == name or generated and measured.startswith((f"{name}/<", f"{name}.<"))
 
 
 def retain(policy: dict, base: dict | None, merged: dict[str, dict[tuple[str, str, int], Line]]) -> dict:
@@ -240,7 +260,7 @@ def retain(policy: dict, base: dict | None, merged: dict[str, dict[tuple[str, st
 
     classes = {(entry["assembly"], entry["name"]) for entry in result["criticalClasses"]}
     for entry in base["criticalClasses"]:
-        measured = any(name == entry["name"] for _, name, _ in merged.get(entry["assembly"], {}))
+        measured = any(in_class(name, entry["name"]) for _, name, _ in merged.get(entry["assembly"], {}))
         if (entry["assembly"], entry["name"]) not in classes and entry["assembly"] in names and measured:
             result["criticalClasses"].append(copy.deepcopy(entry))
 
@@ -418,8 +438,13 @@ def measure(label: str, lines: list[Line], line_floor: float, branch_floor: floa
             f"({branch_percent:.2f}%)"), errors
 
 
-def evaluate(merged: dict[str, dict[tuple[str, str, int], Line]], policy: dict, shipped: list[str]) -> dict:
-    """Check all thresholds and return the summary lines and one finding per assembly and critical class."""
+def evaluate(merged: dict[str, dict[tuple[str, str, int], Line]], policy: dict, shipped: list[str], *,
+             generated: bool = True) -> dict:
+    """Check all thresholds and return the summary lines and one finding per assembly and critical class.
+
+    Without generated, a critical class counts only the lines reported under its own name, as the gate did before
+    it included the classes compiled from the class's async methods and iterators.
+    """
     names = {entry["name"] for entry in policy["assemblies"]}
     unmeasured = sorted(set(shipped) - names)
     if unmeasured:
@@ -446,7 +471,7 @@ def evaluate(merged: dict[str, dict[tuple[str, str, int], Line]], policy: dict, 
 
     for entry in policy["criticalClasses"]:
         lines = [line for (source, name, number), line in merged.get(entry["assembly"], {}).items()
-                 if name == entry["name"]]
+                 if in_class(name, entry["name"], generated=generated)]
         if not lines:
             finding("COVERAGE_CLASS_THRESHOLD", entry, entry["name"], lines,
                     [f"The reports have no class {entry['name']}."])

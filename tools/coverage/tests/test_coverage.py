@@ -157,6 +157,45 @@ class CoverageTests(unittest.TestCase):
         # Assert
         self.assertIn("critical class Doka.Core.Thing line coverage 66.67% is below 98.00%", message)
 
+    def test_generated_class_of_a_critical_class_counts_toward_its_floor(self):
+        for generated in ("Doka.Core.Thing/<RunAsync>d__2", "Doka.Core.Thing.<RunAsync>d__2",
+                          "Doka.Core.Thing/<RunAsync>d__2`1", "Doka.Core.Thing/<Doka-Core-IThing<T>-RunAsync>d__2",
+                          "Doka.Core.Thing/<<RunAsync>g__Step|2_0>d"):
+            with self.subTest(generated=generated):
+                # Arrange
+                name = generated.replace("<", "&lt;").replace(">", "&gt;")
+                reports = [report([(1, 1, 0, 0)]), report([(5, 0, 0, 0)], class_name=name)]
+
+                # Act
+                message = self.failure(reports, policy(line=50, branch=None, critical=[("Doka.Core.Thing", 98)]))
+
+                # Assert
+                self.assertEqual("critical class Doka.Core.Thing line coverage 50.00% is below 98.00%.", message)
+
+    def test_other_class_does_not_count_toward_a_critical_class(self):
+        for other in ("Doka.Core.Thing2", "Doka.Core.Thing`1", "Doka.Core.Thing/Nested", "Doka.Core.Thing.Nested",
+                      "Doka.Core.Thing/Nested/&lt;RunAsync&gt;d__2", "Doka.Core.Thing2/&lt;RunAsync&gt;d__2"):
+            with self.subTest(other=other):
+                # Arrange
+                reports = [report([(1, 1, 0, 0)]), report([(5, 0, 0, 0)], class_name=other)]
+
+                # Act
+                summary = self.verify(reports, policy(line=50, branch=None, critical=[("Doka.Core.Thing", 98)]))
+
+                # Assert
+                self.assertEqual("critical class Doka.Core.Thing: lines 1/1 (100.00%), branches 0/0 (0.00%)",
+                                 summary[1])
+
+    def test_critical_class_with_only_generated_classes_is_measured(self):
+        # Arrange
+        reports = [report([(1, 1, 0, 0)], class_name="Doka.Core.Thing/&lt;RunAsync&gt;d__2")]
+
+        # Act
+        summary = self.verify(reports, policy(line=50, branch=None, critical=[("Doka.Core.Thing", 98)]))
+
+        # Assert
+        self.assertEqual("critical class Doka.Core.Thing: lines 1/1 (100.00%), branches 0/0 (0.00%)", summary[1])
+
     def test_old_report_fails_when_age_is_bounded(self):
         # Arrange
         reports = [report([(1, 1, 0, 0)], timestamp=NOW - 7200)]
@@ -389,6 +428,42 @@ class BaseThresholdTests(unittest.TestCase):
         # Assert
         self.assertEqual(98, held["criticalClasses"][0]["minimumLinePercent"])
 
+    def test_first_branch_floor_of_a_critical_class_applies_to_its_generated_branches_in_the_pull_request(self):
+        for covered, total, floor, status in ((3, 4, None, "failed"), (3, 4, 75, "passed"),
+                                              (3, 4, 76, "failed"), (0, 0, 75, "failed")):
+            with self.subTest(branches=total, floor=floor):
+                # Arrange
+                base = self.base(policy(critical=[("Doka.Core.Thing", 98)]))
+                own = policy(critical=[("Doka.Core.Thing", 50)])
+                own["criticalClasses"][0]["minimumBranchPercent"] = floor
+                merged = {"Doka.Core": {
+                    ("Thing.cs", "Doka.Core.Thing", 1): coverage.Line(True),
+                    ("Thing.cs", "Doka.Core.Thing/<RunAsync>d__2", 2): coverage.Line(True, covered, total),
+                }}
+
+                # Act
+                held = coverage.retain(coverage.protect(own, base), base, merged)
+                finding = coverage.evaluate(merged, held, ["Doka.Core"])["findings"][1]
+
+                # Assert
+                self.assertEqual((98, floor, status),
+                                 (finding["minimumLinePercent"], finding["minimumBranchPercent"], finding["status"]))
+
+    def test_existing_critical_class_branch_floor_cannot_be_removed_or_changed_in_the_pull_request(self):
+        for floor in (None, 50, 100):
+            with self.subTest(floor=floor):
+                # Arrange
+                base = policy(critical=[("Doka.Core.Thing", 98)])
+                base["criticalClasses"][0]["minimumBranchPercent"] = 90
+                own = policy(critical=[("Doka.Core.Thing", 98)])
+                own["criticalClasses"][0]["minimumBranchPercent"] = floor
+
+                # Act
+                held = coverage.protect(own, self.base(base))
+
+                # Assert
+                self.assertEqual(90, held["criticalClasses"][0]["minimumBranchPercent"])
+
     def test_age_bound_removed_in_the_pull_request_keeps_the_value_of_the_base_branch(self):
         # Arrange
         own = policy(max_age=None)
@@ -511,6 +586,17 @@ class RetainTests(unittest.TestCase):
 
         # Assert
         self.assertEqual([], held["criticalClasses"])
+
+    def test_dropped_critical_class_keeps_its_floor_while_only_its_generated_classes_are_measured(self):
+        # Arrange
+        base = self.base(policy(critical=[("Doka.Core.Thing", 98)]))
+        merged = {"Doka.Core": {("src/Core/Thing.cs", "Doka.Core.Thing/<RunAsync>d__2", 1): coverage.Line(True)}}
+
+        # Act
+        held = coverage.retain(policy(), base, merged)
+
+        # Assert
+        self.assertEqual(["Doka.Core.Thing"], [entry["name"] for entry in held["criticalClasses"]])
 
     def test_assembly_dropped_from_the_policy_keeps_its_floors_while_it_is_measured(self):
         # Arrange
@@ -746,6 +832,28 @@ class MeasuredReportTests(unittest.TestCase):
         # Assert
         self.assertEqual(["Probe.Lib: lines 10/11 (90.91%), branches 2/6 (33.33%)",
                           "critical class Probe.Lib.Calc.Nested: lines 1/1 (100.00%), branches 0/0 (0.00%)"], summary)
+
+    def test_critical_class_of_a_measured_report_includes_its_async_method(self):
+        for name, expected in (("coverlet-collector.cobertura.xml", (9, 10, 4, 8)),
+                               ("coverlet-mtp.cobertura.xml", (9, 10, 4, 8)),
+                               ("microsoft-codecoverage.cobertura.xml", (9, 10, 2, 6))):
+            with self.subTest(report=name):
+                # Arrange
+                directory = tempfile.TemporaryDirectory()
+                self.addCleanup(directory.cleanup)
+                Path(directory.name, name).write_bytes((DATA / name).read_bytes())
+                value = {"schemaVersion": 1, "evidenceMaxAgeSeconds": None,
+                         "assemblies": [{"name": "Probe.Lib", "minimumLinePercent": 90, "minimumBranchPercent": 30}],
+                         "criticalClasses": [{"assembly": "Probe.Lib", "name": "Probe.Lib.Calc",
+                                              "minimumLinePercent": 90, "minimumBranchPercent": 30}]}
+                merged = coverage.read_reports(Path(directory.name), value, MEASURED_NOW)
+
+                # Act
+                finding = coverage.evaluate(merged, value, ["Probe.Lib"])["findings"][1]
+
+                # Assert
+                self.assertEqual(expected, (finding["lines"]["covered"], finding["lines"]["total"],
+                                            finding["branches"]["covered"], finding["branches"]["total"]))
 
     def test_coverlet_nested_class_name_is_unknown_to_microsoft_code_coverage(self):
         # Arrange

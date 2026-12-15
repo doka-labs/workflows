@@ -11,7 +11,7 @@ import re
 import subprocess
 from pathlib import Path
 
-from tools.coverage import evidence
+from tools.coverage import coverage, evidence
 from tools.quality_dashboard import comparison, report_pages
 
 # WHY: A tag becomes a file name below data/releases; only the characters of a canonical version are let through,
@@ -76,6 +76,7 @@ def release_summary(entry: dict) -> tuple[dict, list[dict]]:
     counters = comparison.class_counters(measured)
     critical = {(item["assembly"], item["class"]): item for item in measured["evaluation"]["findings"]
                 if item["code"] == "COVERAGE_CLASS_THRESHOLD"}
+    generated = evidence.counts_generated(measured)
     assemblies, details = [], []
     for index, assembly in enumerate(measured["assemblies"]):
         finding = next(item for item in measured["evaluation"]["findings"]
@@ -85,7 +86,9 @@ def release_summary(entry: dict) -> tuple[dict, list[dict]]:
             lines, branches = counters[assembly["name"]][item["name"]]
             classes.append({"id": position, "name": item["name"], "lines": metric(lines),
                             "branches": metric(branches),
-                            "critical": (assembly["name"], item["name"]) in critical})
+                            "critical": any(owner == assembly["name"]
+                                            and coverage.in_class(item["name"], name, generated=generated)
+                                            for owner, name in critical)})
 
         assemblies.append({"id": index, "name": assembly["name"], "lines": metric(finding["lines"]),
                            "branches": metric(finding["branches"]), "status": finding["status"],

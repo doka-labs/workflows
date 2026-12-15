@@ -515,6 +515,14 @@ def read_coverage_evidence(path: Path, environment: dict, root: Path, *, tree: s
     if identity["runAttempt"] > int(environment.get("GITHUB_RUN_ATTEMPT", "0")):
         raise QualificationError("The coverage evidence comes from a later attempt than this qualification.")
 
+    # WHY: The shared reader also replays historical releases. Both jobs use the same tool commit, so this
+    # candidate's gate always writes the rule (tools/coverage/evidence.py, build), even for an empty class
+    # list. Accepting its absence here would let a passing evaluation omit generated code.
+    # https://github.com/doka-labs/workflows/blob/v0.11.0/.github/workflows/coverage-gate.yml#L106
+    # https://github.com/doka-labs/workflows/blob/v0.11.0/.github/workflows/release-qualification.yml#L169
+    if not coverage_evidence.counts_generated(document):
+        raise QualificationError("The candidate's coverage evidence is missing measurement.criticalClasses.")
+
     if document["evaluation"]["status"] != "passed":
         raise QualificationError("The coverage evidence reports a failed coverage gate.")
 
