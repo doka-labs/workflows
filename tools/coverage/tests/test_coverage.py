@@ -428,6 +428,42 @@ class BaseThresholdTests(unittest.TestCase):
         # Assert
         self.assertEqual(98, held["criticalClasses"][0]["minimumLinePercent"])
 
+    def test_first_branch_floor_of_a_critical_class_applies_to_its_generated_branches_in_the_pull_request(self):
+        for covered, total, floor, status in ((3, 4, None, "failed"), (3, 4, 75, "passed"),
+                                              (3, 4, 76, "failed"), (0, 0, 75, "failed")):
+            with self.subTest(branches=total, floor=floor):
+                # Arrange
+                base = self.base(policy(critical=[("Doka.Core.Thing", 98)]))
+                own = policy(critical=[("Doka.Core.Thing", 50)])
+                own["criticalClasses"][0]["minimumBranchPercent"] = floor
+                merged = {"Doka.Core": {
+                    ("Thing.cs", "Doka.Core.Thing", 1): coverage.Line(True),
+                    ("Thing.cs", "Doka.Core.Thing/<RunAsync>d__2", 2): coverage.Line(True, covered, total),
+                }}
+
+                # Act
+                held = coverage.retain(coverage.protect(own, base), base, merged)
+                finding = coverage.evaluate(merged, held, ["Doka.Core"])["findings"][1]
+
+                # Assert
+                self.assertEqual((98, floor, status),
+                                 (finding["minimumLinePercent"], finding["minimumBranchPercent"], finding["status"]))
+
+    def test_existing_critical_class_branch_floor_cannot_be_removed_or_changed_in_the_pull_request(self):
+        for floor in (None, 50, 100):
+            with self.subTest(floor=floor):
+                # Arrange
+                base = policy(critical=[("Doka.Core.Thing", 98)])
+                base["criticalClasses"][0]["minimumBranchPercent"] = 90
+                own = policy(critical=[("Doka.Core.Thing", 98)])
+                own["criticalClasses"][0]["minimumBranchPercent"] = floor
+
+                # Act
+                held = coverage.protect(own, self.base(base))
+
+                # Assert
+                self.assertEqual(90, held["criticalClasses"][0]["minimumBranchPercent"])
+
     def test_age_bound_removed_in_the_pull_request_keeps_the_value_of_the_base_branch(self):
         # Arrange
         own = policy(max_age=None)

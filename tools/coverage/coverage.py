@@ -197,7 +197,7 @@ def base_thresholds(data: bytes | str) -> dict:
 
 
 def protect(policy: dict, base: dict | None) -> dict:
-    """Return the policy a pull request is held to: its own entries with the values the base branch declares."""
+    """Keep the base thresholds while allowing the first branch floor of a critical class."""
     # WHY: The first policy itself arrives through a pull request, as the first release policy does (check_pr_base
     # in tools/release_lines/policy.py); without a policy on the base branch there is nothing to hold it to.
     if base is None:
@@ -205,7 +205,7 @@ def protect(policy: dict, base: dict | None) -> dict:
 
     # WHY: The entries are the pull request's, so a change that adds a package or deletes a project can pass its own
     # check (package-check.yml of 0.7.0 used the packages of main and such a pull request could never pass). The
-    # values of an entry the base branch already has are the base branch's, so lowering a floor takes effect only
+    # numeric floors of an existing entry come from the base branch, so lowering a floor takes effect only
     # after the merge. regression is not replaced: only the release run of a merged commit reads it.
     result = copy.deepcopy(policy)
     result["evidenceMaxAgeSeconds"] = base["evidenceMaxAgeSeconds"]
@@ -215,7 +215,17 @@ def protect(policy: dict, base: dict | None) -> dict:
         entry.update(copy.deepcopy(assemblies.get(entry["name"], {})))
 
     for entry in result["criticalClasses"]:
-        entry.update(copy.deepcopy(classes.get((entry["assembly"], entry["name"]), {})))
+        previous = classes.get((entry["assembly"], entry["name"]))
+        if previous is None:
+            continue
+
+        # WHY: GraphCostExpansion`4 has 0 branches of its own and 12 in generated code. Keeping null would
+        # reject even 12/12 in the very pull request that starts counting them. Use its first positive floor
+        # immediately. measure() still rejects a missing floor on branches and a floor without branches.
+        # https://github.com/doka-labs/Doka.EntityFrameworkCore.Graph/releases/download/v10.0.0/coverage-evidence.json
+        entry["minimumLinePercent"] = previous["minimumLinePercent"]
+        if previous["minimumBranchPercent"] is not None:
+            entry["minimumBranchPercent"] = previous["minimumBranchPercent"]
 
     if "patch" in base:
         result["patch"] = copy.deepcopy(base["patch"])
