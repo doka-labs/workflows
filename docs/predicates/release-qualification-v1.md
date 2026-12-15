@@ -15,8 +15,8 @@ Subject: the `git-tree-<tree>.txt` file of the qualified commit.
 | `tests` | array | per test project: `assembly`, `project`, `passed`, `skipped`, `trx` (`file`, `sha256`; since 0.9.0 also `run`, the artifact the file comes from, and the `passed` and `skipped` results of the file) |
 | `packageValidation` | array | per release package: `package` and the `project` that packs it with `EnablePackageValidation=true`; since 0.6.0 also `configuration`, `nupkg`, `sha256` (the validated archive) and `baselineVersion` |
 | `evidence` | object | since 0.8.0, only for a repository with a quality dashboard: `coverage-evidence.json` and `quality-evidence.json`, each with the SHA-256 of the file the candidate publishes |
-| `reports` | array | optional, with evidence only. Each entry binds `id`, `asset` and the lowercase hexadecimal `sha256` of the original HTML bytes. The candidate copies the complete mapping. |
-| `reportProducer` | object | present with `reports`. Strings `artifactId`, `digest` (ZIP SHA-256), `attempt` and `checkRunId` identify the upload within the signed workflow run. See [report delivery](../workflows/releases.md#repository-reports). |
+| `reports` | array | since 0.11.0, optional with evidence only. Each entry binds `id`, `asset` and the lowercase hexadecimal `sha256` of the original HTML bytes. The candidate copies the complete mapping. |
+| `reportProducer` | object | since 0.11.0, present with `reports`. Strings `artifactId`, `digest` (ZIP SHA-256), `attempt` and `checkRunId` identify the upload within the signed workflow run. See [report delivery](../workflows/releases.md#repository-reports). |
 
 A field is added to this predicate only when every reader treats its absence
 as the earlier behavior: a qualification without `evidence` binds no evidence

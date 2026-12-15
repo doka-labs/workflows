@@ -465,9 +465,11 @@ interprets a report as a passed gate. Never include credentials, personal
 data, private logs or sensitive fixtures, even in hidden fields or scripts.
 The original HTML is a public release asset even if hidden from the site.
 
-Update the pins of qualification, candidate, publication tooling and Pages
-together **before** enabling reports, including the default branch and
-maintained release lines. Earlier settings readers reject the new field,
+Repository reports require workflows 0.11.0 or later. Pin `coverage-gate.yml`,
+`release-qualification.yml`, `release-candidate.yml`, the `release-publish`
+action and `api-reference.yml` to the same release commit **before** enabling
+reports. Update the default branch and maintained release lines, including
+the workflow that rebuilds Pages. Earlier settings readers reject the new field,
 and older candidate tools do not understand the new delivery. No change
 is needed for repositories that omit both options.
 
