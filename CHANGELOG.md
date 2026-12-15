@@ -13,6 +13,8 @@ entries stay under Unreleased.
 
 ## [Unreleased]
 
+## [0.12.0] - 2026-12-15
+
 ### Changed
 
 - A critical class of `.github/coverage-policy.json` now also counts the
