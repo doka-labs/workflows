@@ -179,6 +179,20 @@ class CoverageTests(unittest.TestCase):
 
 
 class PolicyTests(unittest.TestCase):
+    def test_policy_readers_require_integer_schema_version_one(self):
+        for reader in (coverage.parse_policy, coverage.base_thresholds):
+            for version in (True, 1.0, "1", None, 2):
+                with self.subTest(reader=reader.__name__, version=version):
+                    # Arrange
+                    data = json.dumps({**policy(), "schemaVersion": version})
+
+                    # Act
+                    with self.assertRaises(coverage.CoverageError) as raised:
+                        reader(data)
+
+                    # Assert
+                    self.assertIn("must use schemaVersion 1", str(raised.exception))
+
     def load(self, value):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory, "coverage-policy.json")

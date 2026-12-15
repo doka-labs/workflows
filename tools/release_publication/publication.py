@@ -84,6 +84,20 @@ def read_json(path: Path) -> dict:
     return value
 
 
+def require_schema_version(document: dict, path: Path) -> None:
+    """Require the same integer schema version for a candidate and its handoffs."""
+    require(isinstance(document, dict) and coverage.schema_version_one(document.get("schemaVersion")),
+            f"{path.name} requires integer schemaVersion 1.")
+
+
+def read_release_document(path: Path) -> dict:
+    """Read a versioned candidate, symbol probe or handoff document before consuming its entries."""
+    document = read_json(path)
+    require_schema_version(document, path)
+
+    return document
+
+
 def release_notes(root: Path, version: str) -> str:
     """Return the notes of the version's single dated changelog section."""
     text = (root / "CHANGELOG.md").read_text(encoding="utf-8")
@@ -130,21 +144,34 @@ def release_for(api, repository: str, tag: str) -> dict | None:
 def release_assets(api, repository: str, release: dict) -> dict[str, dict]:
     """Return the assets of a release by name."""
     assets = {}
-    for page in range(1, 11):
+    ids = set()
+
+    # WHY: GitHub allows 1000 assets and serves at most 100 per page. Ten full pages are valid.
+    # Read the terminating page even at the limit so a failed request or an extra asset cannot go unnoticed.
+    # https://docs.github.com/en/repositories/releasing-projects-on-github/about-releases#storage-and-bandwidth-quotas
+    # https://docs.github.com/en/rest/releases/assets#list-release-assets
+    page = 1
+    while True:
         entries = api.request(f"repos/{repository}/releases/{release['id']}/assets?per_page=100&page={page}")
-        require(isinstance(entries, list), "The release asset listing is invalid.")
+        require(isinstance(entries, list) and len(entries) <= 100, "The release asset listing is invalid.")
+        require(len(assets) + len(entries) <= 1000, "The release has more than 1000 assets.")
+
         for entry in entries:
+            require(isinstance(entry, dict) and isinstance(entry.get("name"), str) and entry["name"],
+                    "The release asset has no name.")
             require(entry.get("name") not in assets, f"The release has the asset {entry.get('name')} twice.")
+
             # WHY: Downloads address numeric IDs, so two names must never share one remote resource (MySql
             # verify_release_assets).
-            require(type(entry.get("id")) is int and entry["id"] not in {item["id"] for item in assets.values()},
+            require(type(entry.get("id")) is int and entry["id"] not in ids,
                     f"The release asset {entry.get('name')} has no unique ID.")
+            ids.add(entry["id"])
             assets[entry["name"]] = entry
 
         if len(entries) < 100:
             return assets
 
-    raise PublicationError("The release asset listing exceeded its page bound.")
+        page += 1
 
 
 def asset_bytes(repository: str, asset: dict) -> bytes:
@@ -279,10 +306,12 @@ def check_packages(policy: dict, root: Path, directory: Path, version: str, repo
                                    policy["release"]["metadata"], policy["release"]["packageRules"])
     require({item["id"] for item in inventory} == set(policy["release"]["packages"]),
             "The built packages differ from release.packages of the release policy.")
-    symbols = read_json(probes)["probes"]
+
+    symbols = read_release_document(probes)["probes"]
     nuget.validate_symbol_probes(symbols)
     require({probe["package"] for probe in symbols} == {item["nupkg"] for item in inventory},
             "Every package needs its Portable PDB probes.")
+
     return inventory, symbols
 
 
@@ -416,9 +445,9 @@ def write_sbom_handoff(manifest: dict, directory: Path, path: Path) -> None:
 
 def extract_sbom(handoff_path: Path, package_id: str, directory: Path) -> Path:
     """Write one package's SBOM next to its package; both must equal the candidate's digests."""
-    handoff = read_json(handoff_path)
-    require(handoff.get("schemaVersion") == 1 and package_id in handoff.get("packages", {}),
-            f"The SBOM handoff has no entry for {package_id}.")
+    handoff = read_release_document(handoff_path)
+    require(package_id in handoff.get("packages", {}), f"The SBOM handoff has no entry for {package_id}.")
+
     entry = handoff["packages"][package_id]
     require(packages.sha256(directory / entry["nupkg"]) == entry["nupkgSha256"],
             f"{entry['nupkg']} differs from the candidate.")
@@ -433,7 +462,8 @@ def assemble_candidate(handoff: Path, package_dir: Path, output: Path) -> list[s
     # WHY: The handoff carries only text files, as every upload of this repository does (artifact_uploads); the
     # packages come from the product's packages artifact, and each file must have the digest the attested
     # manifest names, so the stage uploads exactly the candidate the candidate job attested.
-    manifest = read_json(handoff / "candidate" / CANDIDATE)
+    manifest = read_release_document(handoff / "candidate" / CANDIDATE)
+
     output.mkdir(parents=True, exist_ok=True)
     for name in (CANDIDATE, NOTES, PROBES):
         (output / name).write_bytes((handoff / "candidate" / name).read_bytes())
@@ -450,7 +480,10 @@ def assemble_candidate(handoff: Path, package_dir: Path, output: Path) -> list[s
         path = handoff / "evidence-handoff" / EVIDENCE_HANDOFF
         require(path.is_file() and path.stat().st_size <= 2 * coverage_evidence.MAX_BYTES,
                 "The evidence handoff is missing or too large.")
-        files = json.loads(path.read_text(encoding="ascii")).get("files", {})
+        document = json.loads(path.read_text(encoding="ascii"))
+        require_schema_version(document, path)
+
+        files = document.get("files", {})
         for name in manifest["evidence"]:
             require(isinstance(files.get(name), str), f"The evidence handoff has no {name}.")
             (output / name).write_text(files[name], encoding="ascii")
@@ -510,7 +543,7 @@ def stage(api, repository: str, directory: Path, *, attempts: int = 30, sleep=ti
 
     NestedSet's stage with MySql's asset reconciliation and SafeMigrations' wait for a new draft.
     """
-    manifest = read_json(directory / CANDIDATE)
+    manifest = read_release_document(directory / CANDIDATE)
     expected = {**expected_assets(manifest), CANDIDATE: packages.sha256(directory / CANDIDATE)}
     tag = manifest["tag"]
     release = release_for(api, repository, tag)
@@ -583,9 +616,9 @@ def download_candidate(api, repository: str, tag: str, output: Path) -> list[str
 
 def verify_candidate(repository: str, directory: Path, *, verify=attestation.verify) -> dict:
     """Verify the downloaded candidate assets byte for byte and against their attestations."""
-    manifest = read_json(directory / CANDIDATE)
-    require(manifest.get("schemaVersion") == 1 and manifest.get("repository") == repository,
-            "The candidate manifest belongs to another repository.")
+    manifest = read_release_document(directory / CANDIDATE)
+    require(manifest.get("repository") == repository, "The candidate manifest belongs to another repository.")
+
     expected = expected_assets(manifest)
     present = {path.name for path in directory.iterdir() if path.is_file()} - {CANDIDATE}
     # WHY: The draft stays editable until it is published; exactly the expected assets with exactly their digests
@@ -596,7 +629,8 @@ def verify_candidate(repository: str, directory: Path, *, verify=attestation.ver
         require(not (directory / name).is_symlink() and packages.sha256(directory / name) == digest,
                 f"{name} differs from the candidate manifest.")
 
-    require(read_json(directory / PROBES).get("probes") == manifest["symbols"], "The symbol probes differ.")
+    probes = read_release_document(directory / PROBES)
+    require(probes.get("probes") == manifest["symbols"], "The symbol probes differ.")
     nuget.validate_symbol_probes(manifest["symbols"])
     source = {"source_digest": manifest["commit"], "source_ref": manifest["sourceRef"]}
     # WHY: The provenance must cover every package with its digest and come from the candidate's commit and line
@@ -706,21 +740,19 @@ def verify_signed_tag(api, root: Path, manifest: dict, signers: str) -> str:
     return local
 
 
-def verify_publisher_environment(api, repository: str, policy: dict, environment_name: str) -> None:
-    """Require reviewers and exactly the active lines as branch grants, each line protected.
-
-    The environment rule of MySql, SafeMigrations and NestedSet.
-    """
-    require(environment_name == policy["release"]["environment"],
-            f"The publish job runs in '{environment_name}', not in {policy['release']['environment']}.")
+def verify_publisher_environment(api, repository: str, policy: dict) -> None:
+    """Check reviewers and exact protected branch grants on the environment named by the release policy."""
+    environment_name = policy["release"]["environment"]
     base = f"repos/{repository}/environments/{quote(environment_name, safe='')}"
     value = api.request(base)
     branch_policy = value.get("deployment_branch_policy") or {}
+
     require(any(rule.get("type") == "required_reviewers" and rule.get("reviewers")
                 for rule in value.get("protection_rules") or []),
             f"Environment {environment_name} has no required reviewers.")
     require(branch_policy.get("custom_branch_policies") is True and branch_policy.get("protected_branches") is False,
             f"Environment {environment_name} must grant selected branches only.")
+
     grants, total = [], None
     for page in range(1, 101):
         response = api.request(f"{base}/deployment-branch-policies?per_page=100&page={page}")
@@ -735,6 +767,7 @@ def verify_publisher_environment(api, repository: str, policy: dict, environment
     require(len(grants) == total and all(grant.get("type") == "branch" and isinstance(grant.get("name"), str)
                                          and not WILDCARD.search(grant["name"]) for grant in grants),
             f"Environment {environment_name} must grant exact branch names only.")
+
     active = {line["sourceRef"] for line in policies.lines_for(policy, "publication")}
     require({f"refs/heads/{grant['name']}" for grant in grants} == active,
             f"Environment {environment_name} grants other branches than the active lines.")
@@ -750,13 +783,15 @@ def authorize(api, environment: dict, root: Path, directory: Path, *, verify=att
     policy = authority["policy"]
     require_release_workflow(policy, environment)
     policies.select_line(policy, manifest["sourceRef"], manifest["version"], purpose="publication")
+
     # WHY: The job does not request an OIDC token of its own; only NuGet/login does, as in MySql, SafeMigrations and
     # NestedSet. Its own request returned HTTP 400 in Tabular's first publication (run 45886213179). nuget.org
-    # Trusted Publishing compares the token's workflow file and environment with the policy before it issues a key,
-    # and the environment's reviewers and branch grants are read here through the API.
-    # https://learn.microsoft.com/nuget/nuget-org/trusted-publishing
+    # Trusted Publishing checks the environment claim at key issuance if its policy names an environment.
+    # Reading that environment's reviewers and grants cannot establish which environment the job used.
+    # https://learn.microsoft.com/en-us/nuget/nuget-org/trusted-publishing#required-token-claims
     # https://github.com/NuGet/NuGetGallery/blob/main/src/NuGetGallery.Services/Authentication/Federated/GitHubTokenPolicyValidator.cs
-    verify_publisher_environment(api, repository, policy, policy["release"]["environment"])
+    verify_publisher_environment(api, repository, policy)
+
     signers = current_signers(api, repository, authority["commit"])
     manifest["tagObject"] = verify_signed_tag(api, root, manifest, signers)
     manifest["authorityCommit"] = authority["commit"]
@@ -812,16 +847,26 @@ def latest_flag(api, repository: str, version: str) -> bool:
         raise
 
     tag = current.get("tag_name", "")
+
     # WHY: The current Latest must be a complete, immutable, stable release with a verified annotated tag before a
     # comparison with it means anything (all three repositories).
     require(tag.startswith("v") and current.get("immutable") is True and current.get("draft") is False
             and current.get("prerelease") is False and not policies.parse_version(tag[1:]).is_prerelease,
             "The current Latest release is not an immutable stable release.")
     verified_tag_commit(api, repository, tag)
+
     # WHY: Without an explicit flag GitHub makes "the most recent non-prerelease, non-draft release, sorted by the
     # created_at attribute" Latest, so a maintenance release published later would replace a higher version.
     # https://docs.github.com/en/rest/releases/releases#get-the-latest-release
     return policies.compare_versions(version, tag[1:]) > 0
+
+
+def verify_latest(api, repository: str, version: str) -> None:
+    """Require Latest to have reached at least this stable version, including on a read-only rerun."""
+    # WHY: A rerun has no make_latest request to inspect. Apply the same signed-tag comparison after every
+    # publication: missing or older Latest still needs promotion, a newer line must keep Latest, and a
+    # prerelease can never be Latest. https://docs.github.com/en/rest/releases/releases#get-the-latest-release
+    require(not latest_flag(api, repository, version), f"GitHub Latest is missing or older than v{version}.")
 
 
 def release_published(api, repository: str, manifest: dict) -> bool:
@@ -870,8 +915,8 @@ def publish_release(api, repository: str, manifest: dict, directory: Path, *, at
     release = release_for(api, repository, manifest["tag"])
     require(release is not None, f"The draft of {manifest['tag']} is missing.")
     require_release_metadata(release, manifest, (directory / NOTES).read_text(encoding="utf-8"))
-    promote = False
     expected = {**expected_assets(manifest), CANDIDATE: packages.sha256(directory / CANDIDATE)}
+
     if release.get("draft"):
         # WHY: The draft stays editable until it is published, and publishing an immutable release locks the assets
         # the draft holds at that moment, not the verified copy of this job. The current assets are compared right
@@ -881,6 +926,7 @@ def publish_release(api, repository: str, manifest: dict, directory: Path, *, at
         promote = latest_flag(api, repository, manifest["version"])
         problems = draft_asset_problems(repository, release_assets(api, repository, release), expected)
         require(not problems, f"The draft of {manifest['tag']} changed since its verification: {', '.join(problems)}.")
+
         # WHY: The release is edited by its numeric ID; a tag-based edit "could address a replacement release
         # between inspection and mutation" (MySql publish_existing_release). make_latest "Defaults to true for
         # newly published releases", so it is always set explicitly. https://docs.github.com/en/rest/releases/releases
@@ -916,9 +962,7 @@ def publish_release(api, repository: str, manifest: dict, directory: Path, *, at
         require(attempt + 1 < attempts, f"{manifest['tag']} did not become an immutable, verified release in time.")
         sleep(10)
 
-    if promote:
-        latest = api.request(f"repos/{repository}/releases/latest")
-        require(latest.get("tag_name") == manifest["tag"], f"GitHub did not make {manifest['tag']} Latest.")
+    verify_latest(api, repository, manifest["version"])
 
     return release
 

@@ -932,6 +932,21 @@ class VerifyCandidateTests(unittest.TestCase):
 
         return verify
 
+    def test_candidate_requires_integer_schema_version_one(self):
+        for version in (True, 1.0, "1", None, 2):
+            with self.subTest(version=version):
+                # Arrange
+                path = self.root / publication.CANDIDATE
+                path.write_text(json.dumps({**self.manifest, "schemaVersion": version}), encoding="ascii")
+
+                # Act
+                with self.assertRaises(publication.PublicationError) as raised:
+                    publication.verify_candidate(REPOSITORY, self.root, verify=self.fake())
+
+                # Assert
+                self.assertIn("schemaVersion", str(raised.exception))
+                self.assertEqual([], self.calls)
+
     def test_attested_candidate_passes(self):
         # Arrange
         fake = self.fake()
@@ -1078,12 +1093,27 @@ class VerifyCandidateTests(unittest.TestCase):
         # Assert
         self.assertIn("qualification-only", str(raised.exception))
 
+    def test_candidate_rejects_a_boolean_symbol_probe_version_even_with_matching_digest(self):
+        # Arrange
+        path = self.root / publication.PROBES
+        path.write_text(json.dumps({"schemaVersion": True, "probes": self.manifest["symbols"]}), encoding="ascii")
+        self.manifest["probesSha256"] = packages.sha256(path)
+        (self.root / publication.CANDIDATE).write_text(json.dumps(self.manifest), encoding="ascii")
+
+        # Act
+        with self.assertRaises(publication.PublicationError) as raised:
+            publication.verify_candidate(REPOSITORY, self.root, verify=self.fake())
+
+        # Assert
+        self.assertIn("schemaVersion", str(raised.exception))
+        self.assertEqual([], self.calls)
+
     def test_conflicting_symbol_probes_fail_during_candidate_verification(self):
         # Arrange
         probes = self.manifest["symbols"]
         probes.append({**probes[0], "sha256": "different"})
         path = self.root / publication.PROBES
-        path.write_text(json.dumps({"probes": probes}), encoding="ascii")
+        path.write_text(json.dumps({"schemaVersion": 1, "probes": probes}), encoding="ascii")
         self.manifest["probesSha256"] = packages.sha256(path)
         (self.root / publication.CANDIDATE).write_text(json.dumps(self.manifest), encoding="ascii")
         fake = self.fake()
@@ -1162,7 +1192,7 @@ class EnvironmentTests(unittest.TestCase):
             routes[f"repos/{policy['repository']}/branches/{branch}"] = {
                 "name": branch.replace("%2F", "/"), "protected": True, "commit": {"sha": COMMIT}}
 
-        return publication.verify_publisher_environment(FakeApi(routes), policy["repository"], policy, "nuget")
+        return publication.verify_publisher_environment(FakeApi(routes), policy["repository"], policy)
 
     def test_exact_active_lines_pass(self):
         # Arrange
@@ -1742,6 +1772,22 @@ class SbomHandoffTests(unittest.TestCase):
         self.target.mkdir()
         (self.target / "Doka.Core.1.2.3.nupkg").write_bytes(b"package")
 
+    def test_sbom_handoff_requires_integer_schema_version_one(self):
+        for version in (True, 1.0, "1", None, 2):
+            with self.subTest(version=version):
+                # Arrange
+                handoff = publication.read_json(self.handoff)
+                handoff["schemaVersion"] = version
+                self.handoff.write_text(json.dumps(handoff), encoding="utf-8")
+
+                # Act
+                with self.assertRaises(publication.PublicationError) as raised:
+                    publication.extract_sbom(self.handoff, "Doka.Core", self.target)
+
+                # Assert
+                self.assertIn("schemaVersion", str(raised.exception))
+                self.assertFalse((self.target / "Doka.Core.spdx.json").exists())
+
     def test_extracted_sbom_has_the_candidate_bytes(self):
         # Arrange
         expected = (self.directory / "Doka.Core.spdx.json").read_bytes()
@@ -1764,19 +1810,22 @@ class SbomHandoffTests(unittest.TestCase):
         self.assertIn("differs from the candidate", str(raised.exception))
 
 
-MANIFEST = {"tag": "v1.0.0", "symbols": [],
+MANIFEST = {"tag": "v1.0.0", "version": "1.0.0", "symbols": [],
             "packages": [{"id": name, "nupkg": f"{name}.1.0.0.nupkg", "snupkg": f"{name}.1.0.0.snupkg"}
                          for name in ("Doka.Core", "Doka.Ext")]}
 
 
 def symbol_patches(served, published):
     """Patch the candidate check, the release lookup and the symbol server for the symbol commands."""
+    latest = {"tag_name": MANIFEST["tag"], "draft": False, "prerelease": False, "immutable": True}
+    api = FakeApi({**verified_tag(MANIFEST["tag"]), f"repos/{REPOSITORY}/releases/latest": latest})
+
     return (unittest.mock.patch.object(publication, "verify_candidate", lambda repository, path: MANIFEST),
             unittest.mock.patch.object(publication, "release_for", lambda api, repository, tag: {
                 "tag_name": tag, "draft": not published}),
             unittest.mock.patch.object(nuget, "pending_symbols", lambda rows, probes, **options: [
                 row for row in rows if row["id"] not in served]),
-            unittest.mock.patch.object(cli_module(), "GitHub", lambda: None))
+            unittest.mock.patch.object(cli_module(), "GitHub", lambda: api))
 
 
 def cli_module():
@@ -1786,6 +1835,29 @@ def cli_module():
 
 
 class PendingPackagesTests(unittest.TestCase):
+    def test_published_release_with_missing_latest_fails_before_readback_can_defer(self):
+        # Arrange
+        directory = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, directory, True)
+
+        api = RecordingFakeApi({f"repos/{REPOSITORY}/releases": [{"tag_name": MANIFEST["tag"], "draft": False}]})
+        args = ["pending-packages", "--candidate", str(directory), "--output", str(directory / "primary"),
+                "--symbols-output", str(directory / "symbols")]
+
+        # Act
+        with (unittest.mock.patch.object(cli_module(), "GitHub", return_value=api),
+              unittest.mock.patch.object(publication, "verify_candidate", return_value=MANIFEST),
+              unittest.mock.patch.object(nuget, "availability", return_value=[]),
+              unittest.mock.patch.dict("os.environ", {"GITHUB_REPOSITORY": REPOSITORY}, clear=True),
+              contextlib.redirect_stderr(io.StringIO()) as errors):
+            code = cli_module().main(args)
+
+        # Assert
+        self.assertEqual(1, code)
+        self.assertIn("Latest", errors.getvalue())
+        self.assertEqual({"GET"}, {method for method, _ in api.calls})
+        self.assertEqual([], list(directory.iterdir()))
+
     def run_pending(self, states, served, published=False):
         directory = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, directory, True)
@@ -1807,7 +1879,7 @@ class PendingPackagesTests(unittest.TestCase):
         states = {"Doka.Core": "matching", "Doka.Ext": "matching"}
 
         # Act
-        primaries, symbols, output = self.run_pending(states, {"Doka.Core", "Doka.Ext"})
+        primaries, symbols, output = self.run_pending(states, {"Doka.Core", "Doka.Ext"}, published=True)
 
         # Assert
         self.assertEqual(([], []), (primaries, symbols))
@@ -1980,6 +2052,47 @@ class PublishCurrentDraftTests(unittest.TestCase):
 
     def tearDown(self):
         self.directory.cleanup()
+
+    def published_api(self, latest):
+        published = {**self.release, "draft": False, "immutable": True}
+        routes = {f"repos/{REPOSITORY}/releases": [published],
+                  f"repos/{REPOSITORY}/releases/7/assets": self.assets}
+
+        if latest:
+            routes.update(verified_tag(latest))
+            routes[f"repos/{REPOSITORY}/releases/latest"] = {**published, "tag_name": latest}
+
+        return RecordingFakeApi(routes)
+
+    def test_rerun_rejects_missing_or_older_latest_without_writing(self):
+        for tag in (None, "v1.2.2"):
+            with self.subTest(tag=tag):
+                # Arrange
+                api = self.published_api(tag)
+
+                # Act
+                with unittest.mock.patch.object(publication, "run"), \
+                        self.assertRaises(publication.PublicationError) as raised:
+                    publication.publish_release(api, REPOSITORY, self.manifest, self.root, attempts=1)
+
+                # Assert
+                self.assertIn("Latest", str(raised.exception))
+                self.assertEqual({"GET"}, {method for method, _ in api.calls})
+
+    def test_rerun_accepts_equal_or_newer_latest_without_writing(self):
+        for tag in ("v1.2.3", "v2.0.0"):
+            with self.subTest(tag=tag):
+                # Arrange
+                api = self.published_api(tag)
+
+                # Act
+                with unittest.mock.patch.object(publication, "run"):
+                    result = publication.publish_release(api, REPOSITORY, self.manifest, self.root, attempts=1)
+
+                # Assert
+                self.assertEqual("v1.2.3", result["tag_name"])
+                self.assertIn(("GET", f"repos/{REPOSITORY}/releases/latest"), api.calls)
+                self.assertEqual({"GET"}, {method for method, _ in api.calls})
 
     def test_recheck_blocks_unsupported_latest_without_writing(self):
         # Arrange

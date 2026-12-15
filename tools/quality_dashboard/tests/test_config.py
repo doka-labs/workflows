@@ -27,6 +27,18 @@ class ConfigTests(unittest.TestCase):
         # Assert
         self.assertEqual(value, parsed)
 
+    def test_schema_version_must_be_the_integer_one(self):
+        for version in (True, 1.0, "1", None, 2):
+            with self.subTest(version=version):
+                # Arrange
+                value = {**settings(), "schemaVersion": version}
+
+                # Act
+                message = self.failure(value)
+
+                # Assert
+                self.assertIn("schemaVersion 1", message)
+
     def test_repository_without_the_file_has_no_dashboard(self):
         # Arrange
         directory = tempfile.TemporaryDirectory()

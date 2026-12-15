@@ -44,15 +44,19 @@ permissions:
 jobs:
   plan:
     name: Plan
+
     # WHY: attestations read lets the plan verify the provenance and the qualification of the release that owns
     # the site, which record the configuration its packages were packed in.
     # https://docs.github.com/en/rest/repos/attestations#list-attestations
     permissions:
       contents: read
       attestations: read
+
     runs-on: ${{ inputs.runs-on }}
+
     # WHY: A bound against hangs: the job reads the release list, one file and one release's attestations.
     timeout-minutes: 5
+
     outputs:
       builds: ${{ steps.plan.outputs.builds }}
       handoff: ${{ steps.plan.outputs.handoff }}
@@ -103,6 +107,7 @@ jobs:
   build:
     name: Build ${{ matrix.tag }}
     needs: plan
+
     # WHY: attestations read lets the dashboard verify the provenance of each release's candidate manifest, as the
     # stage job of release-candidate.yml does for a draft. actions read lets it download the result files of the
     # run of a release whose evidence holds only the sum of its test runs.
@@ -112,14 +117,18 @@ jobs:
       contents: read
       attestations: read
       actions: read
+
     runs-on: ${{ inputs.runs-on }}
+
     strategy:
       # WHY: The released tag is validated even when the site of another tag fails to build, and the reverse.
       fail-fast: false
       matrix:
         include: ${{ fromJSON(needs.plan.outputs.builds) }}
+
     # WHY: A bound against hangs: restoring the shipped projects and building the site take a few minutes.
     timeout-minutes: 20
+
     outputs:
       # WHY: The two jobs read the release list at different moments, so both can find that their tag owns the
       # site. Each job therefore has outputs of its own, named after its role, and the deploy job chooses between
@@ -130,6 +139,7 @@ jobs:
       released-tag: ${{ matrix.role == 'released' && steps.artifact.outputs.name != '' && matrix.tag || '' }}
       released-artifact: ${{ matrix.role == 'released' && steps.artifact.outputs.name || '' }}
       released-fingerprint: ${{ matrix.role == 'released' && steps.dashboard.outputs.fingerprint || '' }}
+
       owner-tag: ${{ matrix.role == 'owner' && steps.artifact.outputs.name != '' && matrix.tag || '' }}
       owner-artifact: ${{ matrix.role == 'owner' && steps.artifact.outputs.name || '' }}
       owner-fingerprint: ${{ matrix.role == 'owner' && steps.dashboard.outputs.fingerprint || '' }}
@@ -294,10 +304,12 @@ jobs:
     name: Hand over to the default branch
     needs: [plan, build]
     if: needs.plan.outputs.handoff == 'true'
+
     # WHY: Starting a workflow run needs actions write.
     # https://docs.github.com/en/rest/actions/workflows#create-a-workflow-dispatch-event
     permissions:
       actions: write
+
     runs-on: ${{ inputs.runs-on }}
     timeout-minutes: 5
 
@@ -318,6 +330,7 @@ jobs:
     if: >-
       needs.plan.outputs.handoff != 'true'
       && (needs.build.outputs.released-artifact != '' || needs.build.outputs.owner-artifact != '')
+
     # WHY: Deploying to Pages needs pages write and an OIDC token, in the github-pages environment. Contents read
     # lets the job check out the pinned site tools and read the release list before deploying.
     # https://docs.github.com/en/pages/getting-started-with-github-pages/using-custom-workflows-with-github-pages
@@ -326,8 +339,10 @@ jobs:
       contents: read
       pages: write
       id-token: write
+
     runs-on: ${{ inputs.runs-on }}
     timeout-minutes: 15
+
     # WHY: Only one deployment runs at a time. queue: max keeps a waiting highest release from being replaced by
     # a lower one that finished building later. Neither supersedes a running deployment.
     # https://docs.github.com/en/actions/how-tos/write-workflows/choose-when-workflows-run/control-workflow-concurrency
@@ -335,6 +350,7 @@ jobs:
       group: ${{ github.repository }}-pages
       cancel-in-progress: false
       queue: max
+
     environment:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}
@@ -370,20 +386,24 @@ jobs:
           decide() {
             local tag="$1" artifact="$2" fingerprint="$3" answer="$RUNNER_TEMP/decide-$2"
             [ -n "$artifact" ] || return 0
+
             GITHUB_OUTPUT="$answer" python3 -E -s -m tools.api_reference should-deploy \
               --repository "$GITHUB_REPOSITORY" --version "${tag#v}"
+
             if grep --quiet --line-regexp 'deploy=true' "$answer"; then
               { echo "deploy=true"; echo "artifact=$artifact"; echo "fingerprint=$fingerprint"; } >> "$GITHUB_OUTPUT"
             fi
           }
+
           decide "$RELEASED_TAG" "$RELEASED_ARTIFACT" "$RELEASED_FINGERPRINT"
           decide "$OWNER_TAG" "$OWNER_ARTIFACT" "$OWNER_FINGERPRINT"
 
-      # WHY: The dashboard was built from the releases listed at build time. A release published since then is
-      # missing from the built site, so the site is not deployed and the run fails with the remedy; there is no
-      # transaction between a release and Pages, and a re-run builds from the current releases.
-      - name: Recheck the releases the dashboard was built from
-        if: steps.decide.outputs.deploy == 'true' && steps.decide.outputs.fingerprint != ''
+      # WHY: Serialization alone cannot stop an older build from restoring source text after an opt-out.
+      # Check the selected site's settings and history under the Pages lock, even for a disabled dashboard.
+      # An absent matrix output must fail the comparison, never skip it.
+      # https://docs.github.com/en/actions/how-tos/write-workflows/choose-when-workflows-run/control-workflow-concurrency
+      - name: Recheck the dashboard settings and release history
+        if: steps.decide.outputs.deploy == 'true'
         working-directory: .workflows
         env:
           GH_TOKEN: ${{ github.token }}

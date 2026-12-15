@@ -95,7 +95,10 @@ def read_evidence(api, repository: str, release: dict, *, verify=attestation.ver
     try:
         with tempfile.TemporaryDirectory(prefix="release-evidence-") as directory:
             root = Path(directory)
-            (root / publication.CANDIDATE).write_bytes(data)
+            path = root / publication.CANDIDATE
+            path.write_bytes(data)
+            publication.require_schema_version(manifest, path)
+
             if (manifest.get("repository"), manifest.get("tag")) != (repository, release["tag"]):
                 raise CatalogError("candidate.json belongs to another release.")
 
@@ -103,8 +106,9 @@ def read_evidence(api, repository: str, release: dict, *, verify=attestation.ver
             # manifest after checking those digests against the attested qualification. Verifying that
             # provenance for the manifest's own commit and line therefore binds the evidence to the
             # qualification; a digest reported by the release API alone would not.
-            origins = verify(root / publication.CANDIDATE, repository, attestation.SLSA_PROVENANCE,
+            origins = verify(path, repository, attestation.SLSA_PROVENANCE,
                              source_digest=manifest["commit"], source_ref=manifest["sourceRef"])
+
             for name, digest in publication.expected_assets(manifest).items():
                 if name not in quality.ASSETS:
                     continue
@@ -119,6 +123,7 @@ def read_evidence(api, repository: str, release: dict, *, verify=attestation.ver
                 (root / name).write_bytes(content)
 
             publication.require_evidence(manifest, {"evidence": manifest["evidence"]}, root)
+
             # WHY: The evidence holds one sum per test project. The runs come from the attested qualification of
             # the candidate's own run, which records them since 0.9.0, and otherwise from the result files of
             # that run while they exist; the sum is shown when neither has them.

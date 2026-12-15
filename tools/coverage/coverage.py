@@ -139,15 +139,26 @@ def decode(data: bytes | str, label: str, *, limit: int = MAX_POLICY_BYTES):
         raise CoverageError(f"{label} is not valid JSON.") from error
 
 
+def schema_version_one(value) -> bool:
+    """Recognize the integer version shared by coverage and dashboard documents."""
+    # WHY: Both true and 1.0 compare equal to 1 after JSON decoding. Even isinstance(value, int) accepts bool.
+    # https://docs.python.org/3/library/stdtypes.html#numeric-types-int-float-complex
+    # https://docs.python.org/3/library/stdtypes.html#boolean-type-bool
+    return type(value) is int and value == 1
+
+
 def parse_policy(data: bytes | str, label: str = "coverage-policy.json") -> dict:
     """Parse and validate a complete coverage policy."""
     policy = decode(data, label)
-    if not isinstance(policy, dict) or set(policy) != POLICY_FIELDS or policy["schemaVersion"] != 1:
+
+    if (not isinstance(policy, dict) or set(policy) != POLICY_FIELDS
+            or not schema_version_one(policy["schemaVersion"])):
         raise CoverageError(f"{label} must use schemaVersion 1 with exactly: {', '.join(sorted(POLICY_FIELDS))}.")
 
     _entries(policy)
     _block(policy["patch"], PATCH_FIELDS, "patch", lowest_allowed=False)
     _block(policy["regression"], REGRESSION_FIELDS, "regression", lowest_allowed=True)
+
     return policy
 
 
@@ -170,11 +181,14 @@ def base_thresholds(data: bytes | str) -> dict:
     # see parse_pull_request_authority in tools/release_lines/policy.py).
     label = "The coverage policy of the base branch"
     policy = decode(data, label)
-    if not isinstance(policy, dict) or not set(policy) >= BASE_FIELDS or policy["schemaVersion"] != 1:
+
+    if (not isinstance(policy, dict) or not set(policy) >= BASE_FIELDS
+            or not schema_version_one(policy["schemaVersion"])):
         raise CoverageError(f"{label} must use schemaVersion 1 with: {', '.join(sorted(BASE_FIELDS))}.")
 
     _entries(policy)
     base = {name: copy.deepcopy(policy[name]) for name in ("evidenceMaxAgeSeconds", "assemblies", "criticalClasses")}
+
     if "patch" in policy:
         _block(policy["patch"], PATCH_FIELDS, "patch", lowest_allowed=False)
         base["patch"] = copy.deepcopy(policy["patch"])

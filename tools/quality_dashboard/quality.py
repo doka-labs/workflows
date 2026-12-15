@@ -57,11 +57,14 @@ def build(coverage_document: dict, coverage_sha256: str, *, release_line: str, q
 
 def check(document) -> None:
     """Validate a quality evidence document."""
-    require(isinstance(document, dict) and set(document) == FIELDS and document["schemaVersion"] == 1
-            and document["kind"] == KIND, f"The document is not {KIND} with schemaVersion 1.")
+    require(isinstance(document, dict) and set(document) == FIELDS
+            and coverage.schema_version_one(document["schemaVersion"]) and document["kind"] == KIND,
+            f"The document is not {KIND} with schemaVersion 1.")
+
     identity = document["identity"]
     require(isinstance(identity, dict) and set(identity) == IDENTITY_FIELDS,
             f"identity must contain exactly: {', '.join(sorted(IDENTITY_FIELDS))}.")
+
     for name in ("repository", "workflowRepository"):
         require(isinstance(identity[name], str) and evidence.REPOSITORY.fullmatch(identity[name]) is not None,
                 f"identity.{name} must be owner/name.")
@@ -83,16 +86,20 @@ def check(document) -> None:
     require(type(identity["qualificationOnly"]) is bool, "identity.qualificationOnly must be true or false.")
     require(isinstance(identity["qualifiedAt"], str) and evidence.TIME.fullmatch(identity["qualifiedAt"]) is not None,
             "identity.qualifiedAt must be a UTC time such as 2026-12-03T10:00:00Z.")
+
     measured = document["coverage"]
+
     # WHY: A qualified candidate has passed its gates, so its coverage evidence is the passed one; failed evidence
     # exists only as a diagnosis of a pull request or a failed run and is never bound to a release.
     require(isinstance(measured, dict) and set(measured) == {"asset", "sha256", "status"}
             and measured["asset"] == COVERAGE_ASSET and isinstance(measured["sha256"], str)
             and evidence.SHA256.fullmatch(measured["sha256"]) is not None and measured["status"] == "passed",
             "coverage must name passed coverage evidence by its digest.")
+
     tests = document["tests"]
     require(isinstance(tests, list) and tests, "tests must name at least one test project.")
     seen = set()
+
     for item in tests:
         require(isinstance(item, dict) and set(item) == {"assembly", "project", "passed", "skipped", "results"}
                 and isinstance(item["assembly"], str) and item["assembly"] not in seen
@@ -104,6 +111,7 @@ def check(document) -> None:
                 and item["passed"] + item["skipped"] > 0 and isinstance(item["results"], list) and item["results"],
                 "A test project entry is invalid or repeated.")
         seen.add(item["assembly"])
+
         for entry in item["results"]:
             require(isinstance(entry, dict) and set(entry) in ({"file", "sha256"}, RESULT_FIELDS)
                     and isinstance(entry["file"], str)

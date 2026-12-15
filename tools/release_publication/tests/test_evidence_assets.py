@@ -198,6 +198,23 @@ class HandoffTests(EvidenceAssetTestCase):
                           (self.directory / "coverage-evidence.json").read_bytes()),
                          (names, (output / "coverage-evidence.json").read_bytes()))
 
+    def test_evidence_handoff_rejects_boolean_schema_version_before_copying_evidence(self):
+        # Arrange
+        handoff, _, _ = self.assemble(self.manifest)
+        path = handoff / "evidence-handoff" / "evidence.json"
+        document = json.loads(path.read_text(encoding="ascii"))
+        document["schemaVersion"] = True
+        path.write_text(json.dumps(document), encoding="ascii")
+        output = self.reports / "retry"
+
+        # Act
+        with self.assertRaises(publication.PublicationError) as raised:
+            publication.assemble_candidate(handoff, self.reports, output)
+
+        # Assert
+        self.assertIn("schemaVersion", str(raised.exception))
+        self.assertFalse((output / "coverage-evidence.json").exists())
+
     def test_candidate_without_evidence_writes_an_empty_handoff(self):
         # Arrange
         del self.manifest["evidence"]

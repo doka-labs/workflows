@@ -26,7 +26,7 @@ def parse(data: bytes | str) -> dict:
     except coverage.CoverageError as error:
         raise ConfigError(str(error)) from error
 
-    if not isinstance(value, dict) or set(value) != FIELDS or value["schemaVersion"] != 1:
+    if not isinstance(value, dict) or set(value) != FIELDS or not coverage.schema_version_one(value["schemaVersion"]):
         raise ConfigError(f"quality-dashboard.json must use schemaVersion 1 with exactly: "
                           f"{', '.join(sorted(FIELDS))}.")
 

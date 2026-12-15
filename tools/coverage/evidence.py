@@ -18,7 +18,7 @@ import tempfile
 from pathlib import Path
 
 from tools.coverage import coverage
-from tools.coverage.coverage import CoverageError, Line, counts
+from tools.coverage.coverage import CoverageError, Line
 
 KIND = "doka.coverage-evidence"
 # WHY: The merge rule of read_reports, named so a reader never adds up measurements merged by another rule: a line
@@ -223,9 +223,11 @@ def _counter(value, label: str) -> dict:
 
 def check(document) -> None:
     """Validate an evidence document, including that its findings agree with its lines."""
-    require(isinstance(document, dict) and set(document) == FIELDS and document["schemaVersion"] == 1
-            and document["kind"] == KIND, f"The document is not {KIND} with schemaVersion 1.")
+    require(isinstance(document, dict) and set(document) == FIELDS
+            and coverage.schema_version_one(document["schemaVersion"]) and document["kind"] == KIND,
+            f"The document is not {KIND} with schemaVersion 1.")
     _check_identity(document["identity"])
+
     measurement = document["measurement"]
     require(isinstance(measurement, dict) and set(measurement) == {"aggregation", "scope", "reports"}
             and measurement["aggregation"] == AGGREGATION and measurement["scope"] == "policy-assemblies",
@@ -235,14 +237,18 @@ def check(document) -> None:
         isinstance(item, dict) and set(item) == {"file", "sha256"} and isinstance(item["file"], str)
         and isinstance(item["sha256"], str) and SHA256.fullmatch(item["sha256"]) is not None for item in reports)
             and len({item["file"] for item in reports}) == len(reports), "measurement.reports is invalid.")
+
     policy = document["policy"]
     require(isinstance(policy, dict) and set(policy) == {"sha256", "snapshot", "shippedAssemblies"}
             and isinstance(policy["sha256"], str) and SHA256.fullmatch(policy["sha256"]) is not None
-            and isinstance(policy["shippedAssemblies"], list), "policy is invalid.")
+            and isinstance(policy["shippedAssemblies"], list)
+            and all(isinstance(name, str) for name in policy["shippedAssemblies"]), "policy is invalid.")
     snapshot = coverage.parse_policy(json.dumps(policy["snapshot"]), "policy.snapshot")
+
     sources = document["sources"]
     require(isinstance(sources, list), "sources must be an array.")
     known = set()
+
     for item in sources:
         require(isinstance(item, dict) and set(item) == {"id", "status", "path", "blob"}
                 and isinstance(item["id"], str) and item["id"] not in known, "A source is invalid or repeated.")
@@ -258,28 +264,33 @@ def check(document) -> None:
     measured = _measured(document["assemblies"], known)
     require(sorted(measured) == sorted(entry["name"] for entry in snapshot["assemblies"]),
             "assemblies must be exactly the policy's assemblies.")
+
     evaluation = document["evaluation"]
     require(isinstance(evaluation, dict) and set(evaluation) == {"status", "findings"}
             and evaluation["status"] in ("passed", "failed") and isinstance(evaluation["findings"], list),
             "evaluation is invalid.")
-    expected = [("COVERAGE_ASSEMBLY_THRESHOLD", entry["name"], None, entry) for entry in snapshot["assemblies"]]
-    expected += [("COVERAGE_CLASS_THRESHOLD", entry["assembly"], entry["name"], entry)
-                 for entry in snapshot["criticalClasses"]]
+
+    # WHY: Matching counters and an empty problems list alone would let a missed floor pass. Replay the gate
+    # against the recorded policy, preserving historical diagnostics even if their wording has since changed.
+    # https://github.com/doka-labs/workflows/blob/v0.10.1/tools/coverage/coverage.py#L407-L445
+    expected = coverage.evaluate(measured, snapshot, policy["shippedAssemblies"])["findings"]
     require(len(evaluation["findings"]) == len(expected), "evaluation needs one finding per policy entry.")
-    for item, (code, assembly, class_name, entry) in zip(evaluation["findings"], expected):
-        require(isinstance(item, dict) and set(item) == FINDING_FIELDS and item["code"] == code
-                and item["assembly"] == assembly and item["class"] == class_name
+
+    for item, entry in zip(evaluation["findings"], expected):
+        label = entry["class"] or entry["assembly"]
+        require(isinstance(item, dict) and set(item) == FINDING_FIELDS and item["code"] == entry["code"]
+                and item["assembly"] == entry["assembly"] and item["class"] == entry["class"]
                 and item["status"] in ("passed", "failed") and isinstance(item["problems"], list)
                 and all(isinstance(problem, str) for problem in item["problems"])
                 and (item["status"] == "failed") == bool(item["problems"])
                 and item["minimumLinePercent"] == entry["minimumLinePercent"]
                 and item["minimumBranchPercent"] == entry["minimumBranchPercent"],
-                f"The finding of {class_name or assembly} does not belong to its policy entry.")
-        # WHY: A reader shows the counters of the findings; they must be the ones the lines of this document add
-        # up to, so a changed finding cannot contradict the measurement beside it.
-        lines = [line for name, line in measured[assembly] if class_name in (None, name)]
-        require((_counter(item["lines"], "lines"), _counter(item["branches"], "branches")) == counts(lines),
-                f"The finding of {class_name or assembly} differs from the measured lines.")
+                f"The finding of {label} does not belong to its policy entry.")
+
+        require(_counter(item["lines"], "lines") == entry["lines"]
+                and _counter(item["branches"], "branches") == entry["branches"],
+                f"The finding of {label} differs from the measured lines.")
+        require(item["status"] == entry["status"], f"The status of {label} differs from the gate.")
 
     changed = document["patch"]
     _check_patch(changed, document["identity"]["context"], {item["path"] for item in sources if item["path"]})
@@ -322,40 +333,44 @@ def _check_patch(value, context: str, paths: set[str]) -> None:
     require(not value["problems"] or value["status"] == "measured", "Only a measured patch can miss its threshold.")
 
 
-def _measured(assemblies, known: set[str]) -> dict[str, list[tuple[str, Line]]]:
-    """Validate the measured lines and return them per assembly with their class name."""
+def _measured(assemblies, known: set[str]) -> dict[str, dict[tuple[str, str, int], Line]]:
+    """Reconstruct the gate's merged lines, using source IDs even for unresolved files."""
     require(isinstance(assemblies, list), "assemblies must be an array.")
-    measured: dict[str, list[tuple[str, Line]]] = {}
+    measured: dict[str, dict[tuple[str, str, int], Line]] = {}
+
     for assembly in assemblies:
         require(isinstance(assembly, dict) and set(assembly) == {"name", "classes"}
                 and isinstance(assembly["name"], str) and assembly["name"] not in measured
                 and isinstance(assembly["classes"], list), "An assembly is invalid or repeated.")
-        lines = measured.setdefault(assembly["name"], [])
+        lines = measured.setdefault(assembly["name"], {})
         classes = set()
+
         for entry in assembly["classes"]:
             require(isinstance(entry, dict) and set(entry) == {"name", "files"} and isinstance(entry["name"], str)
                     and entry["name"] not in classes and isinstance(entry["files"], list),
                     f"A class of {assembly['name']} is invalid or repeated.")
             classes.add(entry["name"])
             files = set()
+
             for file in entry["files"]:
                 require(isinstance(file, dict) and set(file) == {"sourceId", "lines"}
                         and file["sourceId"] in known and file["sourceId"] not in files
                         and isinstance(file["lines"], list) and file["lines"],
                         f"A file of {entry['name']} is invalid or repeated.")
                 files.add(file["sourceId"])
-                numbers = set()
+
                 for line in file["lines"]:
                     require(isinstance(line, dict)
                             and set(line) == {"number", "covered", "coveredBranches", "totalBranches"}
                             and type(line["number"]) is int and 0 < line["number"] <= MAX_COUNT
-                            and line["number"] not in numbers and type(line["covered"]) is bool
+                            and type(line["covered"]) is bool
                             and type(line["coveredBranches"]) is int and type(line["totalBranches"]) is int
                             and 0 <= line["coveredBranches"] <= line["totalBranches"] <= MAX_COUNT,
                             f"A line of {entry['name']} is invalid or repeated.")
-                    numbers.add(line["number"])
-                    lines.append((entry["name"], Line(line["covered"], line["coveredBranches"],
-                                                      line["totalBranches"])))
+
+                    key = (file["sourceId"], entry["name"], line["number"])
+                    require(key not in lines, f"A line of {entry['name']} is invalid or repeated.")
+                    lines[key] = Line(line["covered"], line["coveredBranches"], line["totalBranches"])
 
     return measured
 

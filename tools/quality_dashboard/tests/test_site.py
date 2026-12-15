@@ -1,5 +1,7 @@
 import base64
+import contextlib
 import hashlib
+import io
 import json
 import math
 import re
@@ -539,7 +541,10 @@ class ReleaseApi:
             return {"content": base64.b64encode(json.dumps(self.settings).encode("utf-8")).decode("ascii")}
 
         if "/assets" in route:
-            return self.assets.get(route.split("/releases/")[1].split("/")[0], [])
+            assets = self.assets.get(route.split("/releases/")[1].split("/")[0], [])
+            page = int(route.split("&page=")[1])
+
+            return assets[(page - 1) * 100:page * 100]
 
         if route == "repos/doka-labs/Example":
             return self.repository
@@ -555,8 +560,8 @@ def release(tag, identity=1, prerelease=False):
 ENABLED = {"schemaVersion": 1, "enabled": True, "includePrereleases": True, "publishSourceText": False}
 
 
-MANIFEST = {"repository": "doka-labs/Example", "tag": "v2.0.0", "version": "2.0.0", "commit": "c" * 40,
-            "tree": "e" * 40, "sourceRef": "refs/heads/main"}
+MANIFEST = {"schemaVersion": 1, "repository": "doka-labs/Example", "tag": "v2.0.0", "version": "2.0.0",
+            "commit": "c" * 40, "tree": "e" * 40, "sourceRef": "refs/heads/main"}
 
 
 class Owner:
@@ -596,8 +601,7 @@ class RepositorySettingsTests(unittest.TestCase):
         settings = command.repository_settings(api, "doka-labs/Example")
 
         # Assert
-        self.assertEqual({"schemaVersion": 1, "enabled": False, "includePrereleases": False,
-                          "publishSourceText": False}, settings)
+        self.assertIsNone(settings)
 
     def test_another_request_failure_is_not_read_as_a_missing_file(self):
         # Arrange
@@ -645,6 +649,19 @@ class RepositorySettingsTests(unittest.TestCase):
 
 
 class PlanTests(unittest.TestCase):
+    def test_owner_configuration_rejects_a_boolean_manifest_version(self):
+        # Arrange
+        api = ReleaseApi([release("v2.0.0", 2)], ENABLED)
+        owner = Owner()
+        owner.download = mock.Mock(return_value=json.dumps({**MANIFEST, "schemaVersion": True}).encode("ascii"))
+
+        # Act
+        with self.assertRaises(command.PublicationError) as raised:
+            self.plan(api, "v2.0.0", owner)
+
+        # Assert
+        self.assertIn("schemaVersion", str(raised.exception))
+
     def plan(self, api, tag, owner=None):
         owner = owner or Owner()
         api.assets["2"] = [{"id": 5, "name": "candidate.json", "size": 1}]
@@ -865,13 +882,146 @@ class PlanCommandTests(unittest.TestCase):
         self.assertEqual("Cannot read the default branch of the repository.", str(raised.exception))
 
 
-class FingerprintTests(unittest.TestCase):
-    def test_new_release_changes_the_fingerprint(self):
+class DeploymentTests(StageTestCase):
+    def build(self, api):
+        output = self.stage.parent / "output"
+        output.write_text("", encoding="ascii")
+
+        with (mock.patch.object(command, "GitHub", return_value=api),
+              mock.patch.dict("os.environ", {"GITHUB_OUTPUT": str(output)}),
+              contextlib.redirect_stdout(io.StringIO())):
+            code = command.main(["build", "--repository", "doka-labs/Example", "--root", str(self.stage.parent),
+                                 "--stage", str(self.stage), "--tag", "v1.0.0"])
+
+        self.assertEqual(0, code)
+        values = dict(line.split("=", 1) for line in output.read_text(encoding="ascii").splitlines())
+
+        return values["fingerprint"]
+
+    def recheck(self, api, digest):
+        # WHY: Expected refusals emit GitHub error annotations. Check the message here instead of annotating CI.
+        with (mock.patch.object(command, "GitHub", return_value=api),
+              contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()) as errors):
+            code = command.main(["fingerprint", "--repository", "doka-labs/Example", "--expect", digest])
+
+        return code, errors.getvalue()
+
+    def test_only_the_settings_used_to_build_the_site_allow_deployment(self):
+        cases = [
+            ({**ENABLED, "publishSourceText": True}, ENABLED, 1),
+            (ENABLED, {**ENABLED, "publishSourceText": True}, 1),
+            (ENABLED, {**ENABLED, "includePrereleases": False}, 1),
+            (ENABLED, command.config.DISABLED, 1),
+            (command.config.DISABLED, ENABLED, 1),
+            (ENABLED, None, 1),
+            (None, ENABLED, 1),
+            (command.config.DISABLED, None, 1),
+            (None, None, 0),
+            (command.config.DISABLED, command.config.DISABLED, 0),
+            (ENABLED, ENABLED, 0),
+        ]
+
+        for built, current, expected in cases:
+            with self.subTest(built=built, current=current):
+                # Arrange
+                api = ReleaseApi([release("v1.0.0")], built)
+                digest = self.build(api)
+                api.settings = current
+
+                # Act
+                code, errors = self.recheck(api, digest)
+
+                # Assert
+                self.assertEqual(expected, code)
+                self.assertEqual(bool(expected), "fingerprint" in errors)
+                self.assertEqual(2, sum("/contents/" in route for route in api.routes))
+
+    def test_missing_build_output_cannot_confirm_the_site(self):
         # Arrange
-        before = command.fingerprint(ReleaseApi([release("v1.0.0")]), "doka-labs/Example")
+        api = ReleaseApi([], None)
 
         # Act
-        after = command.fingerprint(ReleaseApi([release("v1.0.0"), release("v1.1.0", 2)]), "doka-labs/Example")
+        code, errors = self.recheck(api, "")
+
+        # Assert
+        self.assertEqual(1, code)
+        self.assertIn("fingerprint", errors)
+
+
+class FingerprintTests(unittest.TestCase):
+    def assets(self, count):
+        api = ReleaseApi([release("v1.0.0")], ENABLED)
+        api.assets["1"] = [{"id": number, "name": f"{number}.json", "size": 1, "digest": "sha256:" + "a" * 64}
+                           for number in range(count)]
+
+        return api
+
+    def test_fingerprint_covers_the_last_asset_across_page_boundaries(self):
+        for count in (99, 100, 101, 999, 1000):
+            with self.subTest(count=count):
+                # Arrange
+                api = self.assets(count)
+                before = command.fingerprint(api, "doka-labs/Example", ENABLED)
+                api.assets["1"][-1]["digest"] = "sha256:" + "b" * 64
+
+                # Act
+                after = command.fingerprint(api, "doka-labs/Example", ENABLED)
+
+                # Assert
+                self.assertNotEqual(before, after)
+
+    def test_listing_beyond_the_release_limit_is_not_silently_truncated(self):
+        # Arrange
+        api = self.assets(1001)
+
+        # Act
+        with self.assertRaises(command.PublicationError) as raised:
+            command.fingerprint(api, "doka-labs/Example", ENABLED)
+
+        # Assert
+        self.assertIn("1000", str(raised.exception))
+
+    def test_reordering_assets_across_pages_keeps_the_fingerprint(self):
+        # Arrange
+        api = self.assets(101)
+        before = command.fingerprint(api, "doka-labs/Example", ENABLED)
+        api.assets["1"].reverse()
+
+        # Act
+        after = command.fingerprint(api, "doka-labs/Example", ENABLED)
+
+        # Assert
+        self.assertEqual(before, after)
+
+    def test_failure_after_a_full_page_does_not_give_a_partial_fingerprint(self):
+        for count, failed_page in ((100, 2), (1000, 11)):
+            with self.subTest(count=count):
+                # Arrange
+                api = self.assets(count)
+                request = api.request
+
+                def fail_page(route, page=failed_page, fetch=request):
+                    if route.endswith(f"&page={page}"):
+                        raise GitHubError("Asset listing failed.")
+
+                    return fetch(route)
+
+                api.request = fail_page
+
+                # Act
+                with self.assertRaises(GitHubError) as raised:
+                    command.fingerprint(api, "doka-labs/Example", ENABLED)
+
+                # Assert
+                self.assertEqual("Asset listing failed.", str(raised.exception))
+
+    def test_new_release_changes_the_fingerprint(self):
+        # Arrange
+        before = command.fingerprint(ReleaseApi([release("v1.0.0")]), "doka-labs/Example", ENABLED)
+
+        # Act
+        after = command.fingerprint(ReleaseApi([release("v1.0.0"), release("v1.1.0", 2)]),
+                                    "doka-labs/Example", ENABLED)
 
         # Assert
         self.assertNotEqual(before, after)
@@ -879,21 +1029,21 @@ class FingerprintTests(unittest.TestCase):
     def test_changed_asset_changes_the_fingerprint(self):
         # Arrange
         api = ReleaseApi([release("v1.0.0")])
-        before = command.fingerprint(api, "doka-labs/Example")
-        api.assets["1"] = [{"name": "candidate.json", "digest": "sha256:" + "a" * 64, "size": 10}]
+        before = command.fingerprint(api, "doka-labs/Example", ENABLED)
+        api.assets["1"] = [{"id": 5, "name": "candidate.json", "digest": "sha256:" + "a" * 64, "size": 10}]
 
         # Act
-        after = command.fingerprint(api, "doka-labs/Example")
+        after = command.fingerprint(api, "doka-labs/Example", ENABLED)
 
         # Assert
         self.assertNotEqual(before, after)
 
     def test_same_releases_give_the_same_fingerprint(self):
         # Arrange
-        first = command.fingerprint(ReleaseApi([release("v1.0.0")]), "doka-labs/Example")
+        first = command.fingerprint(ReleaseApi([release("v1.0.0")]), "doka-labs/Example", ENABLED)
 
         # Act
-        second = command.fingerprint(ReleaseApi([release("v1.0.0")]), "doka-labs/Example")
+        second = command.fingerprint(ReleaseApi([release("v1.0.0")]), "doka-labs/Example", ENABLED)
 
         # Assert
         self.assertEqual(first, second)

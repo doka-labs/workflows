@@ -289,6 +289,18 @@ class ResultEntryTests(unittest.TestCase):
         # Assert
         self.assertEqual(self.item["passed"], sum(entry["passed"] for entry in self.item["results"]))
 
+    def test_quality_schema_version_must_be_the_integer_one(self):
+        for version in (True, 1.0, "1", None, 2):
+            with self.subTest(version=version):
+                # Arrange
+                self.document["schemaVersion"] = version
+
+                # Act
+                message = self.failure()
+
+                # Assert
+                self.assertIn("schemaVersion 1", message)
+
     def test_runs_that_do_not_add_up_fail(self):
         # Arrange
         self.item["results"][1]["passed"] = 2

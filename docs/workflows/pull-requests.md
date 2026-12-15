@@ -134,9 +134,11 @@ source text for one that does. Never documentation, whatever the policy lists:
   of their directory by default;
 - every path an MSBuild item, property or task parameter names, resolved from
   its own file and from every project, also through symbolic links and MSBuild
-  escapes; a file name built from a property the repository sets matches its
-  values, or every file when a script or workflow sets it. Markdown and
-  declared documents set no property.
+  escapes. This includes deleted inputs, the old path of a rename and the
+  last file removed from a referenced directory, even through a symbolic
+  link to the repository root. A file name built from a
+  property the repository sets matches its values, or every file when a
+  script or workflow sets it. Markdown and declared documents set no property.
 
 A test that reads a document after all cannot publish anything untested:
 every release run runs every gate again, and so does every `full` CI run: the

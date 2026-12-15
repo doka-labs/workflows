@@ -197,7 +197,7 @@ def main(argv: list[str] | None = None) -> int:
             return 0
 
         if args.command == "public-consumers":
-            manifest = publication.read_json(args.candidate.resolve() / publication.CANDIDATE)
+            manifest = publication.read_release_document(args.candidate.resolve() / publication.CANDIDATE)
             result = consumers.verify_public(args.candidate.resolve(), manifest["packages"], manifest["version"],
                                              args.root.resolve() / "global.json", args.output.resolve())
             print(json.dumps(result, indent=2, sort_keys=True))
@@ -272,23 +272,35 @@ def main(argv: list[str] | None = None) -> int:
             return 0
 
         manifest = publication.verify_candidate(environment["GITHUB_REPOSITORY"], args.candidate.resolve())
+
         if args.command == "pending-packages":
+            published = publication.release_published(api, environment["GITHUB_REPOSITORY"], manifest)
+
+            # WHY: A pending NuGet readback skips publish-release and ends the job successfully. On a rerun
+            # the release already exists, so confirm Latest before that exit can hide a failed promotion.
+            # https://docs.github.com/en/rest/releases/releases#get-the-latest-release
+            if published:
+                publication.verify_latest(api, environment["GITHUB_REPOSITORY"], manifest["version"])
+
             states = nuget.availability(args.candidate.resolve(), manifest["packages"])
             absent = [item["id"] for item in states if item["state"] == "absent"]
-            published = publication.release_published(api, environment["GITHUB_REPOSITORY"], manifest)
             rows = [] if published else [package for package in manifest["packages"] if package["id"] in absent]
+
             # WHY: Every primary package before every symbol package, each list in dependency order (NestedSet).
             # A symbol package is listed while its Portable PDBs are not served yet, also when its primary is already
             # on nuget.org, so an attempt that stopped between the two pushes still delivers it. One whose PDBs are
             # served is left out: nuget.org would accept it again and replace the available one (MySql's preflight
             # pushes only missing symbols and requests a key only when anything is missing).
-            symbols = publication.pending_symbol_packages(api, environment["GITHUB_REPOSITORY"], manifest,
-                                                          manifest["packages"])
+            symbols = [] if published else publication.pending_symbol_packages(
+                api, environment["GITHUB_REPOSITORY"], manifest, manifest["packages"])
+
             args.output.write_text("".join(f"{row['nupkg']}\n" for row in rows), encoding="ascii")
             args.symbols_output.write_text("".join(f"{row['snupkg']}\n" for row in symbols), encoding="ascii")
             _output("push", "true" if rows or symbols else "false")
+
             print(f"{len(rows)} of {len(manifest['packages'])} primary packages still need to be pushed.")
             print(f"{len(symbols)} of {len(manifest['packages'])} symbol packages still need to be pushed.")
+
             return 0
 
         if args.command == "symbol-pending":

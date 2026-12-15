@@ -13,6 +13,25 @@ entries stay under Unreleased.
 
 ## [Unreleased]
 
+### Fixed
+
+- Change Scope keeps removed and renamed MSBuild inputs in the full check,
+  even when the last file in a referenced directory disappears.
+- Pages rechecks the dashboard settings under the deployment lock, including
+  disabled dashboards, and compares release assets beyond the first page.
+- Coverage evidence must agree with the gate's assessment of the recorded
+  assembly and critical class measurements.
+- Stable release reruns check that GitHub Latest has reached the published
+  version or a newer stable one without republishing.
+- Dashboard history and exports omit the overall coverage change when the
+  compared releases measure different assemblies.
+- The upload self-check distinguishes YAML comments from quoted and literal
+  path content and checks the value of the compression level.
+- Policy, dashboard, evidence and publication readers require integer schema
+  versions. JSON booleans and floating-point values no longer select version 1.
+- The publication example explains when nuget.org checks the environment
+  claim and which environment protections the action verifies.
+
 ## [0.10.1] - 2026-12-11
 
 ### Fixed

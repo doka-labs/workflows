@@ -46,3 +46,9 @@ jobs:
 
       - name: Run the tool tests
         run: python3 -E -s -m unittest discover -s tools -p 'test_*.py' -t . -v
+
+      # WHY: The browser computes comparisons for arbitrary release pairs. Python tests alone cannot check
+      # what the history table and its CSV and JSON downloads show. The Node test runner needs no packages.
+      # https://nodejs.org/api/test.html#running-tests-from-the-command-line
+      - name: Check dashboard history and exports
+        run: node --test tools/quality_dashboard/tests/history.test.mjs

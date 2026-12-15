@@ -105,7 +105,9 @@ between them:
    restores every package from nuget.org only in an isolated consumer,
    compares the current draft with the candidate
    once more, then publishes the immutable release and requires its whole asset
-   inventory to equal the candidate.
+   inventory to equal the candidate. For stable releases it also checks
+   that Latest is the same version or a newer immutable stable release with
+   a verified tag. A rerun repeats the check without publishing again.
    If the readback is still pending after one hour, the job ends without
    failure and re-running it continues.
 
@@ -222,18 +224,24 @@ jobs:
       actions: read
       id-token: write
       attestations: write
-    # WHY: The environment is release.environment of the policy and of the nuget.org policy; its reviewers approve
-    # the publication, and the action requires it in the job's environment claim.
+
+    # WHY: Use release.environment here and in the nuget.org Trusted Publishing policy. The action checks
+    # reviewers and branch grants. nuget.org checks the job's environment claim when issuing a key only
+    # if its policy names the environment.
+    # https://learn.microsoft.com/en-us/nuget/nuget-org/trusted-publishing#required-token-claims
     environment: nuget
+
     # WHY: Publications of one repository run one after another and are never cancelled midway; queue: max keeps
     # up to 100 waiting. https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#jobsjob_idconcurrency
     concurrency:
       group: ${{ github.repository }}-publication
       cancel-in-progress: false
       queue: max
+
     # WHY: The newest generally available GitHub-hosted Ubuntu image.
     # https://github.com/actions/runner-images/issues/14747
     runs-on: ubuntu-26.04
+
     # WHY: Successful publish jobs took up to 60.1 minutes (NestedSet) and 46.6 minutes (MySql) in 31 runs; the NuGet
     # readback alone may wait one hour. 180 minutes is NestedSet's limit.
     timeout-minutes: 180
@@ -350,10 +358,17 @@ release) and the owner has a dashboard, the workflow also builds the owner's
 site again, so its history shows the new release. Each site is built in the
 configuration the attested qualification of its release records for its
 packages; `pack-configuration` applies to a release qualified before 0.6.0
-and to one the release list does not hold yet. Each build decides from the current release list whether its
-tag is deployed. If a release is published
-between the build and the deployment, the deployment stops and the run fails;
-run the job again to build from the current releases. The caller grants
+and to one the release list does not hold yet.
+
+Under the Pages deployment lock the workflow rechecks which tag owns the
+site and compares the selected build's dashboard settings with the default
+branch, including a disabled dashboard or a missing settings file. For an
+enabled dashboard it also compares the releases and all pages of their
+asset listings, including releases at GitHub's [1,000-asset limit](https://docs.github.com/en/repositories/releasing-projects-on-github/about-releases#storage-and-bandwidth-quotas).
+A missing fingerprint or a mismatch stops deployment.
+Run the workflow again to rebuild the site with the current inputs.
+
+The caller grants
 `attestations: read` and `actions: write` in addition to the Pages
 permissions.
 
