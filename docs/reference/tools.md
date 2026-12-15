@@ -5,12 +5,13 @@
 Workflows that need more than a few lines of logic check out `tools/` from the
 exact commit of the workflow itself (`job.workflow_repository` at
 `job.workflow_sha`), so a caller's pin covers the code that runs. The tools use
-the Python standard library. The history view and its exports are tested
-with Node's built-in test runner. Run both suites with:
+the Python standard library. Node's built-in test runner checks the
+history view, its exports and the report frame. Run both suites with
+the following commands.
 
 ```sh
 python3 -m unittest discover -s tools -p 'test_*.py' -t .
-node --test tools/quality_dashboard/tests/history.test.mjs
+node --test tools/quality_dashboard/tests/*.test.mjs
 ```
 
 ## Self check

@@ -560,7 +560,9 @@ The stable address is `quality/reports/scim-compliance/` under the project
 path. It shows the release and tested commit. Direct visits use the same
 [sandbox](https://html.spec.whatwg.org/multipage/iframe-embed-object.html#attr-iframe-sandbox)
 as navigation from the index. Pages serves no raw copy. Inline scripts
-can run, but cannot read the parent DOM or site storage. Preferences are
-in memory for the frame's lifetime. Fragment changes stay in the frame.
+can run, but cannot read the parent DOM or site storage. The report gets
+separate in-memory replacements for `localStorage` and `sessionStorage`.
+Both reset when the report reloads. Links such as `<a href="#section">`
+and fragment-only `history.replaceState` calls stay in the report frame.
 External dependencies, fetch, forms and popups are blocked. Only publish
 trusted documents. Isolation does not sanitize their contents.
