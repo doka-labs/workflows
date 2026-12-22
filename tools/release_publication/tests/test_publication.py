@@ -364,20 +364,84 @@ class PackageInventoryTests(unittest.TestCase):
                 # Assert
                 self.assertIn("names other authors than release.metadata.authors", str(raised.exception))
 
+    def test_package_with_its_own_license_passes(self):
+        # Arrange
+        metadata = {**METADATA, "packageLicenses": {"Doka.Data": {"type": "expression",
+                                                                  "value": "MIT AND Unicode-3.0"}}}
+
+        def setup(root):
+            write_package(root, "Doka.Core")
+            write_package(root, "Doka.Data",
+                          license_element='<license type="expression">MIT AND Unicode-3.0</license>')
+
+        # Act
+        inventory = self.inventory(setup, metadata=metadata)
+
+        # Assert
+        self.assertEqual(["Doka.Core", "Doka.Data"], [item["id"] for item in inventory])
+
+    def test_package_that_differs_from_its_own_license_fails(self):
+        # Arrange
+        metadata = {**METADATA, "packageLicenses": {"Doka.Core": {"type": "expression",
+                                                                  "value": "MIT AND Unicode-3.0"}}}
+
+        # Act
+        with self.assertRaises(packages.PackageError) as raised:
+            self.inventory(lambda root: write_package(root, "Doka.Core"), metadata=metadata)
+
+        # Assert
+        self.assertIn("declares another license than release.metadata.packageLicenses for Doka.Core",
+                      str(raised.exception))
+
+    def test_conflicting_license_after_the_expected_package_license_fails(self):
+        # Arrange
+        metadata = {**METADATA, "packageLicenses": {"Doka.Core": {"type": "expression", "value": "Apache-2.0"}}}
+        licenses = '<license type="expression">Apache-2.0</license><license type="expression">MIT</license>'
+
+        # Act
+        with self.assertRaises(packages.PackageError) as raised:
+            self.inventory(lambda root: write_package(root, "Doka.Core", license_element=licenses), metadata=metadata)
+
+        # Assert
+        self.assertIn("Doka.Core.1.2.3.nupkg", str(raised.exception))
+        self.assertIn("license", str(raised.exception))
+
+    def test_package_license_file_in_a_sibling_package_does_not_count(self):
+        # Arrange
+        metadata = {**METADATA, "packageLicenses": {"Doka.Data": {"type": "file", "value": "LICENSE.md"}}}
+
+        def setup(root):
+            write_package(root, "Doka.Core")
+            write_package(root, "Doka.Data", license_element='<license type="file">LICENSE.md</license>')
+            with zipfile.ZipFile(root / "Doka.Core.1.2.3.nupkg", "a") as archive:
+                archive.writestr("LICENSE.md", b"License text")
+
+        # Act
+        with self.assertRaises(packages.PackageError) as raised:
+            self.inventory(setup, metadata=metadata)
+
+        # Assert
+        self.assertIn("Doka.Data.1.2.3.nupkg does not contain its license file LICENSE.md", str(raised.exception))
+
     def test_license_file_named_by_the_policy_passes(self):
         # Arrange
-        metadata = {**METADATA, "license": {"type": "file", "value": "LICENSE.txt"}}
+        license_file = {"type": "file", "value": "LICENSE.txt"}
 
         def setup(root):
             write_package(root, "Doka.Core", license_element='<license type="file">LICENSE.txt</license>')
             with zipfile.ZipFile(root / "Doka.Core.1.2.3.nupkg", "a") as archive:
                 archive.writestr("LICENSE.txt", b"Custom license")
 
-        # Act
-        inventory = self.inventory(setup, metadata=metadata)
+        for field in ({"license": license_file}, {"packageLicenses": {"Doka.Core": license_file}}):
+            with self.subTest(field=field):
+                # Arrange
+                metadata = {**METADATA, **field}
 
-        # Assert
-        self.assertEqual(["Doka.Core"], [item["id"] for item in inventory])
+                # Act
+                inventory = self.inventory(setup, metadata=metadata)
+
+                # Assert
+                self.assertEqual(["Doka.Core"], [item["id"] for item in inventory])
 
     def test_license_file_missing_from_the_package_fails(self):
         # Arrange

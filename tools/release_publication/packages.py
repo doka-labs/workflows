@@ -96,13 +96,23 @@ def check_metadata(record: ElementTree.Element, entries: dict[str, bytes], name:
     # with SDK 11.0.100).
     authors = [author.strip() for author in (record.findtext("{*}authors") or "").split(",")]
     require(authors == metadata["authors"], f"{name} names other authors than release.metadata.authors.")
-    license_node = record.find("{*}license")
-    expected = metadata["license"]
-    require(license_node is not None and license_node.get("type") == expected["type"]
-            and license_node.text == expected["value"],
-            f"{name} declares another license than release.metadata.license.")
+
+    # WHY: A package that ships third-party data can need a composite expression while its siblings keep the
+    # default. Bind the override to the checked package ID. Accepting just the first license would let a second
+    # declaration contradict the one the policy approved.
+    # https://learn.microsoft.com/nuget/reference/nuspec#license
+    package_id = record.findtext("{*}id")
+    own = metadata.get("packageLicenses", {}).get(package_id)
+    expected = metadata["license"] if own is None else own
+    source = "license" if own is None else f"packageLicenses for {package_id}"
+    licenses = record.findall("{*}license")
+    require(len(licenses) <= 1, f"{name} declares more than one license element.")
+    require(len(licenses) == 1 and licenses[0].get("type") == expected["type"]
+            and licenses[0].text == expected["value"],
+            f"{name} declares another license than release.metadata.{source}.")
     require(expected["type"] != "file" or expected["value"] in entries,
             f"{name} does not contain its license file {expected['value']}.")
+
     require(record.findtext("{*}projectUrl") == metadata["projectUrl"],
             f"{name} names another project URL than release.metadata.projectUrl.")
     # WHY: pack writes "Package Description" when Description is unset and omits <tags> without PackageTags

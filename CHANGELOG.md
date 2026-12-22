@@ -13,6 +13,36 @@ entries stay under Unreleased.
 
 ## [Unreleased]
 
+## [0.13.0] - 2026-12-22
+
+### Added
+
+- `release.metadata` of `.github/release-policy.json` accepts the optional
+  `packageLicenses`: the license a single package must carry instead of
+  `license`, for example `MIT AND Unicode-3.0` for a package that also ships
+  third-party data. It names only packages of `release.packages`. Policies
+  without the field are checked as before. Earlier readers reject the field,
+  so update the workflow and publication action pins first.
+
+### Changed
+
+- Change Scope treats new content of an existing image below a declared path
+  as documentation when its only build reference is a plain NuGet pack
+  entry. Other build inputs still require the full check. Declare
+  `assets/**` in `.github/change-scope.json` to use it. An added, removed or
+  renamed packed image still runs the full check.
+
+### Fixed
+
+- Change Scope now requires the full check for relative input paths inside
+  `Exec` arguments, file reads such as `ReadAllText` and item transforms
+  passed to tasks such as `Copy`. This also protects packed images.
+- Package checks reject multiple license elements in a primary package
+  even when the first one matches the policy.
+- Change Scope no longer takes every file for a build input because a project
+  names the repository root in a property or lists computed item paths. In
+  NestedSet and SafeMigrations every documentation change ran the full check.
+
 ## [0.12.0] - 2026-12-15
 
 ### Changed

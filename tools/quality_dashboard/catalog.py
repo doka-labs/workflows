@@ -162,7 +162,7 @@ def read_evidence(api, repository: str, release: dict, *, verify=attestation.ver
                     api, repository, report, download=artifact)
 
             if kept is not None:
-                print(f"::notice::{release['tag']}: the test counts are the sum over the runs: {kept}.")
+                print(f"::notice::{release['tag']}: the test counts are the sum over the runs: {kept.rstrip('.')}.")
 
             return {"manifest": manifest, "manifestSha256": hashlib.sha256(data).hexdigest(),
                     "coverage": evidence.parse((root / quality.COVERAGE_ASSET).read_bytes()),
