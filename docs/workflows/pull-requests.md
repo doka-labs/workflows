@@ -155,9 +155,9 @@ This is a static check. It cannot follow arbitrary shell expansion, execute
 MSBuild functions or inspect programs invoked by a task. Keep paths read
 that way outside the declared documentation patterns.
 
-New content of an existing image (`.png`, `.svg`, `.jpg`, `.jpeg`, `.gif`,
-`.ico`, `.webp`) below a declared path such as `assets/**` can count as
-documentation when the only reference is a plain `<None Include="..."
+Since 0.13.0, new content of an existing image (`.png`, `.svg`, `.jpg`,
+`.jpeg`, `.gif`, `.ico`, `.webp`) below a declared path such as `assets/**`
+can count as documentation when the only reference is a plain `<None Include="..."
 Pack="true" />` with optional `PackagePath` and `Visible` attributes.
 The gate still checks other references, including embedded resources,
 task inputs and uses of `@(None)`. Project directories and symbolic links

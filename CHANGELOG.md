@@ -13,6 +13,8 @@ entries stay under Unreleased.
 
 ## [Unreleased]
 
+## [0.13.0] - 2026-12-22
+
 ### Added
 
 - `release.metadata` of `.github/release-policy.json` accepts the optional

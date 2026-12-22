@@ -28,8 +28,9 @@ the following fields in `release.metadata` cover a package with third-party data
 The policy accepts flat expressions with `AND`, `OR` and `WITH` or a relative
 file path. Each primary package must have exactly one matching
 [`license` element](https://learn.microsoft.com/nuget/reference/nuspec#license).
-A license file must be in that same package. Update workflow and publication
-action pins before adding `packageLicenses`, as older readers reject it.
+A license file must be in that same package. `packageLicenses` requires
+workflows 0.13.0 or later: update the workflow and publication action pins
+before adding it, as older readers reject it.
 
 `release.packageRules` states for `tags`, `description`,
 `rootLicense` and `xmlDocumentation` whether the package check requires tags,
