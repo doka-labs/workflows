@@ -132,23 +132,36 @@ source text for one that does. Never documentation, whatever the policy lists:
   of its own directory; it stays protected below `.github/`;
 - everything below a project directory, because SDK projects include the files
   of their directory by default;
-- every path an MSBuild item, property or task parameter names, resolved from
-  its own file and from every project, also through symbolic links and MSBuild
-  escapes. This includes deleted inputs, the old path of a rename and the
+- literal input paths in MSBuild items, properties and task parameters
+  (except for the image case below). The check resolves them from the
+  declaring file and project directories and follows symbolic links and
+  MSBuild escapes. This includes deleted inputs, the old path of a rename and the
   last file removed from a referenced directory, even through a symbolic
   link to the repository root. A file name built from a
   property the repository sets matches its values, or every file when a
   script or workflow sets it. Markdown and declared documents set no property.
   A property that names the repository root counts as the paths built from it
   (`$(RepositoryRoot)/samples/**/*.cs`), and as the whole repository when it is
-  used on its own; an item transform counts as every file with its literal
-  ending (`%(Name).dll`).
+  used on its own or a path cannot be resolved, including in an `Exists`
+  condition. An item transform counts as every file with its literal
+  ending (`%(Name).dll`). A computed file name without a known ending can
+  require the full check.
+
+The check also looks for relative paths with a directory component inside
+`Exec` arguments, the first argument of `System.IO.File` calls and `Exists`,
+and transforms such as `@(D->'../../docs/%(N).md')` in task parameters.
+It treats the metadata in this example as a wildcard in the file name.
+This is a static check. It cannot follow arbitrary shell expansion, execute
+MSBuild functions or inspect programs invoked by a task. Keep paths read
+that way outside the declared documentation patterns.
 
 New content of an existing image (`.png`, `.svg`, `.jpg`, `.jpeg`, `.gif`,
-`.ico`, `.webp`) below a declared path such as `assets/**` is documentation even
-when a package contains it: no test depends on the pixels, and every release
-run packs and checks the package again. An added, removed or renamed packed
-image is `full`.
+`.ico`, `.webp`) below a declared path such as `assets/**` can count as
+documentation when the only reference is a plain `<None Include="..."
+Pack="true" />` with optional `PackagePath` and `Visible` attributes.
+The gate still checks other references, including embedded resources,
+task inputs and uses of `@(None)`. Project directories and symbolic links
+stay protected. Adding, removing or renaming a packed image is `full`.
 
 A test that reads a document after all cannot publish anything untested:
 every release run runs every gate again, and so does every `full` CI run: the

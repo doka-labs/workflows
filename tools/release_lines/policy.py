@@ -320,9 +320,13 @@ def _author(value: Any) -> bool:
 
 
 def _license(value: Any, label: str) -> None:
-    """Validate one license as pack writes it to the nuspec: an SPDX expression or a file in the package."""
+    """Validate the supported expression or file path shape for both default and package licenses."""
     license_value = _object(value, LICENSE_FIELDS, label)
     kind = _choice(license_value["type"], ("expression", "file"), f"{label} type")
+
+    # WHY: The policy checks the flat expressions used by the products, not a local copy of the SPDX registry.
+    # NuGet pack checks the expression and check_metadata compares the resulting declaration with this policy.
+    # https://learn.microsoft.com/nuget/reference/msbuild-targets#packing-a-license-expression-or-a-license-file
     pattern = LICENSE_EXPRESSION if kind == "expression" else LICENSE_FILE
     if not isinstance(license_value["value"], str) or pattern.fullmatch(license_value["value"]) is None:
         raise PolicyError(f"{label} value must be an SPDX license expression for type expression "
@@ -333,6 +337,7 @@ def _metadata(value: Any, packages: list[str]) -> None:
     """Validate the package metadata every release package must carry."""
     optional = {PACKAGE_LICENSES} if isinstance(value, dict) and PACKAGE_LICENSES in value else set()
     metadata = _object(value, METADATA_FIELDS | optional, "Release metadata")
+
     authors = metadata["authors"]
     if (not isinstance(authors, list) or not authors or not all(_author(author) for author in authors)
             or len(set(authors)) != len(authors)):
@@ -340,12 +345,14 @@ def _metadata(value: Any, packages: list[str]) -> None:
                           "or semicolons, each of at most 256 characters.")
 
     _license(metadata["license"], "Release metadata license")
+
     if optional:
         licenses = metadata[PACKAGE_LICENSES]
         if not isinstance(licenses, dict) or not licenses:
             raise PolicyError("Release metadata packageLicenses must be a nonempty object of package IDs.")
 
         # WHY: An entry for a package the release does not contain would never be compared with a nuspec.
+        # Use the same exact IDs as check_packages in tools/release_publication/publication.py.
         unknown = sorted(set(licenses) - set(packages))
         if unknown:
             raise PolicyError("Release metadata packageLicenses names packages outside release.packages: "

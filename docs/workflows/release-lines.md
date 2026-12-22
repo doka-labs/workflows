@@ -11,16 +11,25 @@ repository of the run.
 `license` (`{"type": "expression", "value": "<SPDX expression>"}` or
 `{"type": "file", "value": "<path in the package>"}`) and the `projectUrl`
 every release package must carry; the package check compares each package's
-nuspec with them. The optional `packageLicenses` maps a package ID of
-`release.packages` to the license that package must carry instead, for a
-package that also ships third-party data:
+nuspec with them. The optional `packageLicenses` is a nonempty map keyed by
+exact IDs from `release.packages`. Each entry replaces the default license
+for one package. Every other package still needs the default. For example,
+the following fields in `release.metadata` cover a package with third-party data.
 
 ```json
-"license": {"type": "expression", "value": "MIT"},
-"packageLicenses": {
-  "Example.Data": {"type": "expression", "value": "MIT AND Unicode-3.0"}
+{
+  "license": {"type": "expression", "value": "MIT"},
+  "packageLicenses": {
+    "Example.Data": {"type": "expression", "value": "MIT AND Unicode-3.0"}
+  }
 }
 ```
+
+The policy accepts flat expressions with `AND`, `OR` and `WITH` or a relative
+file path. Each primary package must have exactly one matching
+[`license` element](https://learn.microsoft.com/nuget/reference/nuspec#license).
+A license file must be in that same package. Update workflow and publication
+action pins before adding `packageLicenses`, as older readers reject it.
 
 `release.packageRules` states for `tags`, `description`,
 `rootLicense` and `xmlDocumentation` whether the package check requires tags,

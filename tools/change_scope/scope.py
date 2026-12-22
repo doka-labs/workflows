@@ -1,7 +1,7 @@
 """Classify a change as documentation only or full, and judge an aggregate gate by that scope.
 
-A product repository lists its documentation in `.github/change-scope.json`. A change is documentation only when
-every changed path matches one of those patterns and none is a path that can change a build, a test or a package.
+A product repository lists its documentation in `.github/change-scope.json`. Every changed path must match one
+of those patterns and pass the build input checks. Replacing an image used only for packaging is allowed.
 Anything else, and every event that is not a pull request, is a full change.
 """
 
@@ -12,6 +12,7 @@ import json
 import os
 import posixpath
 import re
+import shlex
 import subprocess
 import xml.etree.ElementTree as ElementTree
 from pathlib import Path, PurePosixPath
@@ -39,6 +40,10 @@ REFERENCE_ITEMS = {"PackageReference", "PackageVersion", "GlobalPackageReference
 PROPERTY = re.compile(r"[$@%]\([^)]*\)")
 # @(Item->'expression') with an optional separator; the expression names the files the item list stands for.
 TRANSFORM = re.compile(r"@\([^()'>]+->\s*'([^']*)'(?:\s*,\s*'[^']*')?\s*\)")
+# A quoted first argument can contain commas. An unquoted one can contain $(Property) before the path.
+FILE_ARGUMENT = re.compile(r"(?:\[System\.IO\.File\]::\w+|\bExists)\s*\(\s*"
+                           r"""(?:(["'`])(.+?)\1|((?:\$\([^)]+\)|[^,()])+))""", re.IGNORECASE)
+
 # Marks a project-relative value that continues $(MSBuildProjectDirectory) without a separator.
 GLUED = "\0"
 # WHY: A bound against reading large data files; text that opens a file by name is far smaller.
@@ -94,13 +99,13 @@ def tracked_files(root: Path) -> list[str]:
 
 
 def build_inputs(root: Path, files: list[str] | None = None, patterns: list[str] | None = None,
-                 *, changes: list[str] | None = None) -> dict:
+                 *, changes: list[str] | None = None, image_content: bool = False) -> dict:
     """Return what MSBuild can read: project directories, referenced paths, globs, file-name patterns and links."""
     files = tracked_files(root) if files is None else files
     inputs = {"directories": set(), "paths": set(), "globs": [], "names": set(), "projectRelative": set(),
               "candidates": set(), "nameTemplates": set(), "links": _links(root, files),
               "linkPaths": {name for name in files if (root / name).is_symlink()}}
-    documents, definitions, roots = [], {}, {}
+    documents, definitions, roots = [], {}, set()
     for name in files:
         project = root / name
         relative = PurePosixPath(name)
@@ -128,15 +133,19 @@ def build_inputs(root: Path, files: list[str] | None = None, patterns: list[str]
                     definitions.setdefault(prop.tag.split("}")[-1].lower(), set()).add((prop.text or "").strip())
 
     for project, document in documents:
-        for name, value in _root_definitions(root, project, document):
-            roots.setdefault(name, set()).add(value)
+        roots.update(_root_definitions(root, project, document))
 
     consumed = _root_uses(inputs, documents, roots)
+    skip_icons = image_content and not _uses_none_items(documents)
+
     for project, document in documents:
         parents = {child: parent for parent in document.iter() for child in parent}
         for element in document.iter():
             parent = parents.get(element)
             is_item = parent is not None and parent.tag.split("}")[-1] == "ItemGroup"
+            if skip_icons and is_item and _packed_image(element):
+                continue
+
             if is_item and element.tag.split("}")[-1] not in REFERENCE_ITEMS:
                 for attribute in ("Include", "Update"):
                     for value in (element.attrib.get(attribute) or "").split(";"):
@@ -149,9 +158,20 @@ def build_inputs(root: Path, files: list[str] | None = None, patterns: list[str]
             if parent is not None and _is_root_definition(parent, element, root, project, consumed):
                 values = [*element.attrib.values()]
 
+            command = element.get("Command") if element.tag.split("}")[-1] == "Exec" else None
             for text in values:
+                _embedded_inputs(inputs, root, project.parent, text, command=text == command)
+
                 for value in text.split(";"):
-                    _add_candidate(inputs, root, project.parent, value.strip())
+                    value = value.strip()
+                    _add_candidate(inputs, root, project.parent, value)
+
+                    # WHY: GetFileHash can receive a computed path directly or through another property.
+                    # Resolve image paths at their declaration so omitting a pack item cannot hide this reader.
+                    # https://learn.microsoft.com/visualstudio/msbuild/getfilehash-task
+                    # https://learn.microsoft.com/visualstudio/msbuild/msbuild-properties
+                    if image_content and PurePosixPath(value).suffix.lower() in IMAGE_SUFFIXES:
+                        _add_input(inputs, root, project.parent, value)
 
     _resolve_project_relative(inputs, root, changes or [])
     _expand_name_templates(inputs, root, _property_sources(files, patterns or []), definitions,
@@ -167,6 +187,64 @@ def build_inputs(root: Path, files: list[str] | None = None, patterns: list[str]
     return inputs
 
 
+def _embedded_inputs(inputs: dict, root: Path, directory: Path, text: str, *, command: bool) -> None:
+    """Resolve paths within commands, function calls and transforms before splitting MSBuild item lists."""
+    # WHY: Exec hands a command line to a shell. Keep quoted arguments together, including spaces, and
+    # separate redirections and pipes. An unmatched quote leaves the input unknown, so require a full run.
+    # https://learn.microsoft.com/visualstudio/msbuild/exec-task
+    # https://docs.python.org/3/library/shlex.html#improved-compatibility-with-shells
+    paths = []
+    if command:
+        lexer = shlex.shlex(text, posix=True, punctuation_chars=";<>|&")
+        lexer.whitespace_split = True
+        lexer.commenters = ""
+        try:
+            paths.extend(re.sub(r"^[-\w.]+=", "", word) for word in lexer)
+        except ValueError:
+            inputs["names"].add("*")
+            return
+
+    # WHY: File.ReadAllText and Exists consume the first argument. Treating every quoted argument as a path
+    # would protect the entire repository when GetPathOfFileAbove starts its search at the root.
+    # https://learn.microsoft.com/visualstudio/msbuild/property-functions#static-property-functions
+    # https://learn.microsoft.com/visualstudio/msbuild/property-functions#msbuild-getpathoffileabove
+    # https://learn.microsoft.com/visualstudio/msbuild/msbuild-conditions
+    paths.extend((match[2] or match[3]).strip() for match in FILE_ARGUMENT.finditer(text))
+
+    # WHY: Copy accepts transformed item lists directly. Preserve the directory and literal suffix instead
+    # of matching every document of that extension. A bare output name such as Graph's
+    # $(OutDir)%(Filename)%(Extension) supplies no literal directory to resolve.
+    # https://learn.microsoft.com/visualstudio/msbuild/copy-task
+    # https://learn.microsoft.com/visualstudio/msbuild/msbuild-transforms
+    for match in TRANSFORM.finditer(text):
+        paths.append(re.sub(r"%\([^)]+\)", "*", match[1]))
+
+    for path in paths:
+        if "/" in path or "\\" in path:
+            _add_candidate(inputs, root, directory, path)
+            _add_input(inputs, root, directory, path)
+
+
+def _packed_image(item: ElementTree.Element) -> bool:
+    """Recognize a single image included only for packaging, as in the products' src/Directory.Build.props."""
+    # WHY: Pack also applies to EmbeddedResource and other build actions. Only omit the plain None declaration
+    # for a content change. A second reference (a task, a glob or another item) must still protect the file.
+    # https://learn.microsoft.com/nuget/reference/msbuild-targets#packing-an-icon-image-file
+    include = item.get("Include", "")
+    return (item.tag.split("}")[-1] == "None" and item.get("Pack", "").lower() == "true"
+            and len(item) == 0 and set(item.attrib) <= {"Include", "Pack", "PackagePath", "Visible"}
+            and ";" not in include and PurePosixPath(include).suffix.lower() in IMAGE_SUFFIXES)
+
+
+def _uses_none_items(documents: list) -> bool:
+    """Keep the original inputs when a task can consume the None list without spelling out its paths."""
+    # WHY: An item reference such as @(None) includes the package icon as well.
+    # https://learn.microsoft.com/visualstudio/msbuild/msbuild-items#reference-items-in-a-project-file
+    reference = re.compile(r"[@%]\(\s*None\b", re.IGNORECASE)
+    return any(reference.search(text) for _, document in documents for element in document.iter()
+               for text in (*element.attrib.values(), element.text or ""))
+
+
 def _root_value(root: Path, project: Path, text: str | None) -> bool:
     """Return whether a property value is the repository root, relative to the file that sets it."""
     value = unquote((text or "").strip().replace("\\", "/"))
@@ -175,11 +253,10 @@ def _root_value(root: Path, project: Path, text: str | None) -> bool:
             and _within(project.parent.resolve().relative_to(root.resolve()).as_posix(), value) == ".")
 
 
-def _root_definitions(root: Path, project: Path, document: ElementTree.Element) -> list[tuple[str, str]]:
+def _root_definitions(root: Path, project: Path, document: ElementTree.Element) -> set[str]:
     """Return the properties of one file that hold the repository root."""
-    return [(prop.tag.split("}")[-1].lower(), (prop.text or "").strip())
-            for group in document.iter() if group.tag.split("}")[-1] == "PropertyGroup"
-            for prop in group if _root_value(root, project, prop.text)]
+    return {prop.tag.split("}")[-1].lower() for group in document.iter()
+            if group.tag.split("}")[-1] == "PropertyGroup" for prop in group if _root_value(root, project, prop.text)}
 
 
 def _is_root_definition(parent: ElementTree.Element, element: ElementTree.Element, root: Path, project: Path,
@@ -189,29 +266,38 @@ def _is_root_definition(parent: ElementTree.Element, element: ElementTree.Elemen
             and _root_value(root, project, element.text))
 
 
-def _root_uses(inputs: dict, documents: list, roots: dict[str, set[str]]) -> set[str]:
+def _root_uses(inputs: dict, documents: list, roots: set[str]) -> set[str]:
     """Record the paths built from properties that hold the repository root; return the fully resolved properties."""
     # WHY: "<RepositoryRoot>$(MSBuildThisFileDirectory)../..</RepositoryRoot>" reads nothing by itself; the build
     # reads what "$(RepositoryRoot)/samples/**/*.cs" names. Taking the root itself as an input directory made
     # every file of the repository a build input. A property that is also used on its own (a working directory, an
     # argument of a function or task), that no file uses, or whose path stays unknown keeps the whole repository.
+    # https://learn.microsoft.com/visualstudio/msbuild/msbuild-properties
     resolved, unresolved = set(), set()
     for name in roots:
         use = re.compile(rf"\$\(\s*{re.escape(name)}\s*(\)|\.)", re.IGNORECASE)
+        default = re.compile(rf"""\s*(['"])\$\({re.escape(name)}\)\1\s*==\s*(['"])\2\s*""", re.IGNORECASE)
+
         for _, document in documents:
             for element in document.iter():
                 texts = [(key == "Condition", text) for key, text in element.attrib.items()]
                 texts.append((False, element.text or ""))
                 for condition, text in texts:
+                    # WHY: The guard on a default value only compares the property with an empty string.
+                    # Other conditions can read paths through Exists, including paths we cannot resolve.
+                    # https://learn.microsoft.com/visualstudio/msbuild/msbuild-conditions
+                    if condition and default.fullmatch(text):
+                        continue
+
                     for value in text.split(";"):
                         for match in use.finditer(value):
                             path = _path_after(value.strip(), use) if match[1] == ")" else None
                             if path is None:
                                 path = _embedded_path(value, match) if match[1] == ")" else ""
 
-                            if not _add_root_path(inputs, path) and not condition:
+                            if not _add_root_path(inputs, path):
                                 unresolved.add(name)
-                            elif path:
+                            else:
                                 resolved.add(name)
 
     return resolved - unresolved
@@ -259,15 +345,19 @@ def _derived_name(value: str) -> str | None:
 
     # WHY: "%(PackageFolder)/%(AssemblyName).dll" can name any .dll file but no document, so the literal end of the
     # name stays; brackets are escaped because the name is matched as an fnmatch pattern.
+    # https://learn.microsoft.com/visualstudio/msbuild/msbuild-transforms
     name = PurePosixPath(match[1].replace("\\", "/")).name
     tail = re.split(r"\)", name)[-1] if PROPERTY.search(name) else name
     return "*" + re.sub(r"([\[*?])", r"[\1]", tail)
 
 
 def _only_reformats(value: str, prop: str) -> bool:
-    """Return whether a property value is the property itself with nothing but separators replaced."""
+    """Recognize the comma-separated reference paths returned by SafeMigrations' validation target."""
+    # WHY: Only the list separator changes here. Other punctuation is significant: replacing '-' with '.'
+    # can turn guide-md into a different input, guide.md (DerivedItemTests).
+    # https://learn.microsoft.com/visualstudio/msbuild/property-functions#string-property-functions
     name = re.escape(prop)
-    inner = rf"\$\({name}(?:\.Replace\('[^\w']*',\s*'[^\w']*'\))*\)"
+    inner = rf"\$\({name}(?:\.Replace\(',',\s*';'\))?\)"
     return re.fullmatch(rf"(?:\$\(\[MSBuild\]::(?:Unescape|Escape)\({inner}\)\)|{inner})", value,
                         re.IGNORECASE) is not None
 
@@ -276,14 +366,19 @@ def _lists_items(value: str, computed: set[str]) -> bool:
     """Return whether a value lists items or one metadata of them, whose sources are recorded themselves."""
     match = TRANSFORM.fullmatch(value)
     metadata = re.fullmatch(r"%\(([\w-]+)\)", match[1]) if match is not None else None
-    # WHY: Metadata the repository computes from a property ("<Path>$(DocDir)/x.md</Path>") is not recorded.
+
+    # WHY: Metadata computed from a property ("<Path>$(DocDir)/x.md</Path>") can name an additional input.
+    # https://learn.microsoft.com/visualstudio/msbuild/msbuild-transforms
     return (re.fullmatch(r"@\([\w.-]+\)", value) is not None
             or (metadata is not None and metadata[1].lower() not in computed))
 
 
 def _computed_metadata(documents: list) -> set[str]:
     """Return the item metadata, set as elements or attributes, whose value MSBuild would have to compute."""
-    names = set()
+    # WHY: MSBuild supplies Filename even without a declaration. It strips the extension, so guide.md.txt
+    # can become a separate guide.md input. Tracking only the original item would miss that document.
+    # https://learn.microsoft.com/visualstudio/msbuild/msbuild-well-known-item-metadata
+    names = {"filename"}
     for _, document in documents:
         for group in document.iter():
             if group.tag.split("}")[-1] not in ("ItemGroup", "ItemDefinitionGroup"):
@@ -322,7 +417,9 @@ def _expand_name_templates(inputs: dict, root: Path, files: list[str], definitio
                            computed: set[str]) -> None:
     """Turn file names built from properties into the names the repository can give them."""
     texts = None
-    for template in sorted(inputs.pop("nameTemplates")):
+    for path in sorted(inputs.pop("nameTemplates")):
+        template = PurePosixPath(path).name
+
         # An item list (@(Compile)) or metadata (%(Filename)) in a file name names files MSBuild derives from other
         # items, which are recorded themselves; anything else MSBuild could only compute stays unknown.
         if re.fullmatch(r"@\([^)]*\)", template):
@@ -360,10 +457,13 @@ def _expand_name_templates(inputs: dict, root: Path, files: list[str], definitio
                 names = set()
                 break
 
-            # WHY: The files of an item list and the literal metadata of its items are recorded where they are
-            # declared, so a property that only lists them names no further file.
-            values = {value for value in values
-                      if not _lists_items(value, computed) and not _only_reformats(value, prop)}
+            # WHY: Only a standalone list reuses the recorded paths. A target can prepend another directory
+            # to the same file names, so ../docs/$(Names) can read a document outside the project.
+            # https://learn.microsoft.com/visualstudio/msbuild/msbuild-items#reference-items-in-a-project-file
+            if path == f"$({prop})" and any(_lists_items(value, computed) for value in values):
+                values = {value for value in values
+                          if not _lists_items(value, computed) and not _only_reformats(value, prop)}
+
             if any(PROPERTY.search(value) for value in values):
                 inputs["names"].add("*")
                 names = set()
@@ -571,7 +671,7 @@ def _add_input(inputs: dict, root: Path, directory: Path, value: str) -> None:
 
         name = PurePosixPath(value).name
         if PROPERTY.search(name):
-            inputs["nameTemplates"].add(name)
+            inputs["nameTemplates"].add(value)
         elif name:
             inputs["names"].add(name)
 
@@ -661,11 +761,8 @@ def decision_indexes(root: Path, files: list[str], patterns: list[str]) -> set[s
     return result
 
 
-def is_documentation(path: str, patterns: list[str], inputs: dict, modified: bool = False) -> bool:
-    """Return whether a changed path is documentation that no build, test or package reads.
-
-    `modified` states that the change only replaces the content of a file that exists before and after it.
-    """
+def is_documentation(path: str, patterns: list[str], inputs: dict) -> bool:
+    """Return whether a declared document is outside the inputs protected for this change."""
     pure = PurePosixPath(path)
     if _protected(pure, path in inputs.get("decisionIndexes", ())):
         return False
@@ -675,12 +772,6 @@ def is_documentation(path: str, patterns: list[str], inputs: dict, modified: boo
     name_match, glob_match = inputs.get("nameMatch"), inputs.get("globMatch")
     read = (path in inputs["paths"] or (name_match is not None and name_match.fullmatch(pure.name))
             or (glob_match is not None and glob_match.fullmatch(path)))
-    # WHY: A package icon is a build input, but new pixels in a file the repository lists change no code a test
-    # runs, and every release run packs and checks the package again. An added, removed or renamed image can still
-    # break the pack step, so only new content of an existing image is documentation.
-    if read and modified and pure.suffix.lower() in IMAGE_SUFFIXES:
-        read = False
-
     if (read or path in inputs["linkPaths"]
             or any(directory == "." or path.startswith(f"{directory}/") for directory in inputs["directories"])):
         return False
@@ -724,17 +815,30 @@ def classify(root: Path, base: str, head: str) -> dict:
     paths, links, modified = changed_paths_and_links(root, base, head)
 
     files = tracked_files(root)
-    inputs = build_inputs(root, files, patterns, changes=paths)
-    inputs["linkPaths"].update(links)
-    inputs["decisionIndexes"] = decision_indexes(root, files, patterns)
+
+    # WHY: An added, renamed or removed icon can break pack even if the same diff replaces another icon.
+    # Keep both groups separate so only existing images can omit plain packaging references.
+    images = {path for path in modified if PurePosixPath(path).suffix.lower() in IMAGE_SUFFIXES}
+    others = []
 
     # WHY: The policy is the repository's declaration that nothing reads these paths. It is overruled only by what
-    # the tracked files state: a protected file type, a project directory, or a path a project includes or packs.
+    # the tracked files state: a protected file type, a project directory or a build input for this change.
     # Whether a test or script opens a declared document by name is not searched for: words in source text do not
     # say what a program reads, and a repository's tests check its packages, not its documents. Every other event
     # than a pull request is full, and every release run runs every gate again, so a test that reads a document
     # after all fails in the next scheduled, push or release run.
-    others = sorted(path for path in paths if not is_documentation(path, patterns, inputs, path in modified))
+    for image_content, group in ((False, set(paths) - images), (True, images)):
+        if not group:
+            continue
+
+        inputs = build_inputs(root, files, patterns, changes=paths, image_content=image_content)
+        inputs["linkPaths"].update(links)
+        if not image_content:
+            inputs["decisionIndexes"] = decision_indexes(root, files, patterns)
+
+        others.extend(path for path in group if not is_documentation(path, patterns, inputs))
+
+    others.sort()
     scope = "docs" if patterns and paths and not others else "full"
 
     return {"scope": scope, "paths": len(paths), "nonDocumentation": others[:20]}

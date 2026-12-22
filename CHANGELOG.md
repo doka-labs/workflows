@@ -25,12 +25,18 @@ entries stay under Unreleased.
 ### Changed
 
 - Change Scope treats new content of an existing image below a declared path
-  as documentation, even when a package contains the image. Declare
+  as documentation when its only build reference is a plain NuGet pack
+  entry. Other build inputs still require the full check. Declare
   `assets/**` in `.github/change-scope.json` to use it. An added, removed or
   renamed packed image still runs the full check.
 
 ### Fixed
 
+- Change Scope now requires the full check for relative input paths inside
+  `Exec` arguments, file reads such as `ReadAllText` and item transforms
+  passed to tasks such as `Copy`. This also protects packed images.
+- Package checks reject multiple license elements in a primary package
+  even when the first one matches the policy.
 - Change Scope no longer takes every file for a build input because a project
   names the repository root in a property or lists computed item paths. In
   NestedSet and SafeMigrations every documentation change ran the full check.
