@@ -829,6 +829,227 @@ class ContractGapTests(unittest.TestCase):
         self.assertEqual(("full", ["src/manual/guide.md"]), (result["scope"], result["nonDocumentation"]))
 
 
+class RepositoryRootPropertyTests(unittest.TestCase):
+    """A property that names the repository root, as the package consumers of NestedSet use it."""
+
+    ROOT = ("<PropertyGroup><RepositoryRoot Condition=\"'$(RepositoryRoot)' == ''\">"
+            "$(MSBuildThisFileDirectory)../../..</RepositoryRoot></PropertyGroup>")
+
+    def setUp(self):
+        self.repository = Repository()
+        self.addCleanup(self.repository.close)
+
+    def change_after(self, body, changed="docs/guide.md"):
+        self.repository.write("eng/consumer/App/App.csproj",
+                              f'<Project Sdk="Microsoft.NET.Sdk">{self.ROOT}{body}</Project>')
+        self.repository.write("docs/My Guide.md", "Guide")
+        self.repository.base = self.repository.commit()
+        self.repository.write(changed, "changed")
+        return self.repository.classify()
+
+    def test_root_used_only_in_source_paths_keeps_documents_documentation(self):
+        # Arrange
+        body = ('<ItemGroup><Compile Include="$(RepositoryRoot)/samples/**/*.cs" '
+                'Exclude="$(RepositoryRoot)/samples/**/obj/**" /></ItemGroup>')
+
+        # Act
+        result = self.change_after(body)
+
+        # Assert
+        self.assertEqual("docs", result["scope"])
+
+    def test_document_read_through_the_root_is_full(self):
+        bodies = ('<ItemGroup><None Include="$(RepositoryRoot)/docs/My Guide.md" /></ItemGroup>',
+                  '<Target Name="A"><Copy SourceFiles="$(RepositoryRoot)/docs/My Guide.md" /></Target>',
+                  '<Target Name="A"><Copy SourceFiles="$(repositoryroot)\\docs\\My Guide.md" /></Target>',
+                  '<Target Name="A"><Exec Command="cat &quot;$(RepositoryRoot)/docs/My Guide.md&quot;" /></Target>',
+                  '<Target Name="A"><Exec Command="ls $(RepositoryRoot)/docs --all" /></Target>',
+                  "<PropertyGroup><Guide>$(RepositoryRoot)/docs/My Guide.md</Guide></PropertyGroup>")
+        for body in bodies:
+            with self.subTest(body=body):
+                # Arrange
+                repository, self.repository = self.repository, Repository()
+                self.addCleanup(repository.close)
+
+                # Act
+                result = self.change_after(body, "docs/My Guide.md")
+
+                # Assert
+                self.assertEqual("full", result["scope"])
+
+    def test_root_handed_on_as_a_whole_is_full(self):
+        bodies = ('<Target Name="A"><Exec Command="./run" WorkingDirectory="$(RepositoryRoot)" /></Target>',
+                  "<PropertyGroup><Other>$(RepositoryRoot)</Other></PropertyGroup>",
+                  "<PropertyGroup><Other>$(RepositoryRoot.Trim())/docs</Other></PropertyGroup>",
+                  "<PropertyGroup><Other>$([System.IO.Path]::Combine($(RepositoryRoot), 'docs'))</Other>"
+                  "</PropertyGroup>",
+                  '<Target Name="A"><Copy SourceFiles="$(RepositoryRoot)/$(Folder)/guide.md" /></Target>')
+        for body in bodies:
+            with self.subTest(body=body):
+                # Arrange
+                repository, self.repository = self.repository, Repository()
+                self.addCleanup(repository.close)
+                used = '<ItemGroup><Compile Include="$(RepositoryRoot)/samples/A.cs" /></ItemGroup>'
+
+                # Act
+                result = self.change_after(used + body)
+
+                # Assert
+                self.assertEqual("full", result["scope"])
+
+    def test_root_no_file_uses_is_full(self):
+        # Arrange
+        body = ""
+
+        # Act
+        result = self.change_after(body)
+
+        # Assert
+        self.assertEqual("full", result["scope"])
+
+
+class DerivedItemTests(unittest.TestCase):
+    """Item lists computed during the build, as the package validation of SafeMigrations uses them."""
+
+    def setUp(self):
+        self.repository = Repository()
+        self.addCleanup(self.repository.close)
+
+    def change_after(self, body):
+        self.repository.write("Directory.Build.targets", f"<Project>{body}</Project>")
+        self.repository.base = self.repository.commit()
+        self.repository.write("docs/guide.md", "changed")
+        return self.repository.classify()
+
+    def test_transform_to_another_extension_keeps_documents_documentation(self):
+        # Arrange
+        body = "<ItemGroup><A Include=\"@(D->'$(NuGetPackageRoot)%(Folder)/%(Name).dll')\" /></ItemGroup>"
+
+        # Act
+        result = self.change_after(body)
+
+        # Assert
+        self.assertEqual("docs", result["scope"])
+
+    def test_transform_that_can_name_a_document_is_full(self):
+        for expression in ("%(Folder)/%(Name).md", "%(Folder)/%(Name)", "docs/guide%(Extension)"):
+            with self.subTest(expression=expression):
+                # Arrange
+                body = f"<ItemGroup><A Include=\"@(D->'{expression}')\" /></ItemGroup>"
+
+                # Act
+                result = self.change_after(body)
+
+                # Assert
+                self.assertEqual("full", result["scope"])
+
+    def test_property_listing_task_outputs_keeps_documents_documentation(self):
+        # Arrange
+        body = ("<PropertyGroup><Paths>@(R->'%(ReferencePath)', ',')</Paths>"
+                "<Paths>$([MSBuild]::Unescape($(Paths.Replace(',', ';'))))</Paths></PropertyGroup>"
+                '<ItemGroup><A Include="$(Paths)" /></ItemGroup>')
+
+        # Act
+        result = self.change_after(body)
+
+        # Assert
+        self.assertEqual("docs", result["scope"])
+
+    def test_property_listing_computed_metadata_is_full(self):
+        # Arrange
+        body = ('<ItemGroup><R Include="a"><ReferencePath>$(Folder)/guide.md</ReferencePath></R></ItemGroup>'
+                "<PropertyGroup><Paths>@(R->'%(ReferencePath)')</Paths></PropertyGroup>"
+                '<ItemGroup><A Include="$(Paths)" /></ItemGroup>')
+
+        # Act
+        result = self.change_after(body)
+
+        # Assert
+        self.assertEqual("full", result["scope"])
+
+    def test_property_that_replaces_text_is_full(self):
+        # Arrange
+        body = ("<PropertyGroup><Paths>@(R)</Paths><Paths>$(Paths.Replace('x', 'docs/guide.md'))</Paths>"
+                '</PropertyGroup><ItemGroup><A Include="$(Paths)" /></ItemGroup>')
+
+        # Act
+        result = self.change_after(body)
+
+        # Assert
+        self.assertEqual("full", result["scope"])
+
+
+class PackedImageTests(unittest.TestCase):
+    ICON = ('<Project Sdk="Microsoft.NET.Sdk"><ItemGroup><None Pack="true" PackagePath="/" '
+            'Include="$(MSBuildThisFileDirectory)../assets/$(MSBuildProjectName)/icon-128.png" />'
+            "</ItemGroup></Project>")
+
+    def setUp(self):
+        self.repository = Repository({"schemaVersion": 1, "documentation": ["docs/**", "assets/**"]})
+        self.addCleanup(self.repository.close)
+        self.repository.write("src/Directory.Build.props", self.ICON)
+        self.repository.write("assets/Core/icon-128.png", "old pixels")
+        self.repository.write("assets/Core/icon.svg", "<svg />")
+        self.repository.base = self.repository.commit()
+
+    def test_new_content_of_a_packed_image_is_docs(self):
+        # Arrange
+        self.repository.write("assets/Core/icon-128.png", "new pixels")
+        self.repository.write("assets/Core/icon.svg", "<svg></svg>")
+
+        # Act
+        result = self.repository.classify()
+
+        # Assert
+        self.assertEqual("docs", result["scope"])
+
+    def test_added_packed_image_is_full(self):
+        # Arrange
+        self.repository.write("assets/Other/icon-128.png", "pixels")
+
+        # Act
+        result = self.repository.classify()
+
+        # Assert
+        self.assertEqual("full", result["scope"])
+
+    def test_removed_packed_image_is_full(self):
+        # Arrange
+        (self.repository.root / "assets/Core/icon-128.png").unlink()
+
+        # Act
+        result = self.repository.classify()
+
+        # Assert
+        self.assertEqual("full", result["scope"])
+
+    def test_image_the_policy_does_not_list_is_full(self):
+        # Arrange
+        repository = Repository()
+        self.addCleanup(repository.close)
+        repository.write("assets/Core/icon-128.png", "old")
+        repository.base = repository.commit()
+        repository.write("assets/Core/icon-128.png", "new")
+
+        # Act
+        result = repository.classify()
+
+        # Assert
+        self.assertEqual("full", result["scope"])
+
+    def test_new_content_of_a_packed_document_is_full(self):
+        # Arrange
+        self.repository.write("src/Core/Core.csproj", PROJECT.replace("README.md", "docs\\guide.md"))
+        self.repository.base = self.repository.commit()
+        self.repository.write("docs/guide.md", "changed")
+
+        # Act
+        result = self.repository.classify()
+
+        # Assert
+        self.assertEqual("full", result["scope"])
+
+
 class DecisionIndexTests(unittest.TestCase):
     ENTRY = {"id": "D-001", "title": "First", "status": "accepted", "date": "2026-12-06", "path": "D-001-first.md",
              "supersedes": [], "superseded_by": None, "amends": [], "amended_by": [], "depends_on": []}

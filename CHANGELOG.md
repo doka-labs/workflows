@@ -13,6 +13,19 @@ entries stay under Unreleased.
 
 ## [Unreleased]
 
+### Changed
+
+- Change Scope treats new content of an existing image below a declared path
+  as documentation, even when a package contains the image. Declare
+  `assets/**` in `.github/change-scope.json` to use it. An added, removed or
+  renamed packed image still runs the full check.
+
+### Fixed
+
+- Change Scope no longer takes every file for a build input because a project
+  names the repository root in a property or lists computed item paths. In
+  NestedSet and SafeMigrations every documentation change ran the full check.
+
 ## [0.12.0] - 2026-12-15
 
 ### Changed

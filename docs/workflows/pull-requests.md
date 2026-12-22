@@ -139,19 +139,26 @@ source text for one that does. Never documentation, whatever the policy lists:
   link to the repository root. A file name built from a
   property the repository sets matches its values, or every file when a
   script or workflow sets it. Markdown and declared documents set no property.
+  A property that names the repository root counts as the paths built from it
+  (`$(RepositoryRoot)/samples/**/*.cs`), and as the whole repository when it is
+  used on its own; an item transform counts as every file with its literal
+  ending (`%(Name).dll`).
+
+New content of an existing image (`.png`, `.svg`, `.jpg`, `.jpeg`, `.gif`,
+`.ico`, `.webp`) below a declared path such as `assets/**` is documentation even
+when a package contains it: no test depends on the pixels, and every release
+run packs and checks the package again. An added, removed or renamed packed
+image is `full`.
 
 A test that reads a document after all cannot publish anything untested:
 every release run runs every gate again, and so does every `full` CI run: the
 next pull request that changes code, a scheduled run, and a run on a push to
-`main` where the CI has that trigger, as in the example below. In
-SafeMigrations and NestedSet today, contract tests and release tools read
-`docs/`; they declare only files such as `CODE_OF_CONDUCT.md` or
-`CONTRIBUTING.md` until those tests are gone.
+`main` where the CI has that trigger, as in the example below.
 
 ```json
 {
   "schemaVersion": 1,
-  "documentation": ["docs/**", "CHANGELOG.md", "CONTRIBUTING.md"]
+  "documentation": ["docs/**", "assets/**", "CHANGELOG.md", "CONTRIBUTING.md"]
 }
 ```
 
