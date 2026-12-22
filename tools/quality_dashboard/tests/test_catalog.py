@@ -1,4 +1,6 @@
+import contextlib
 import copy
+import io
 import json
 
 from tools.coverage import evidence
@@ -40,6 +42,11 @@ class Releases:
         return []
 
 
+# WHY: GitHub turns a "::notice::" line of the test log into an annotation of the run, so the tests capture it.
+SUM_NOTICE = (f"::notice::v{VERSION}: the test counts are the sum over the runs: "
+              "The artifact list of the run has no artifacts field.\n")
+
+
 class CatalogTestCase(EvidenceAssetTestCase):
     def setUp(self):
         super().setUp()
@@ -77,9 +84,11 @@ class BuildTests(CatalogTestCase):
         self.fake.add(f"v{VERSION}", self.files())
 
         # Act
-        entries = self.build()
+        with contextlib.redirect_stdout(io.StringIO()) as output:
+            entries = self.build()
 
         # Assert
+        self.assertEqual(SUM_NOTICE, output.getvalue())
         self.assertEqual(
             ([f"v{VERSION}"], "passed", [("candidate.json", self.manifest["commit"], "refs/heads/main")]),
             ([entry["tag"] for entry in entries], entries[0]["evidence"]["coverage"]["evaluation"]["status"],
@@ -116,9 +125,11 @@ class BuildTests(CatalogTestCase):
         verify = self.attesting([{"file": "unit.trx", "sha256": "d" * 64}])
 
         # Act
-        entries = catalog.build(self.fake, REPOSITORY, verify=verify, download=self.fake.download)
+        with contextlib.redirect_stdout(io.StringIO()) as output:
+            entries = catalog.build(self.fake, REPOSITORY, verify=verify, download=self.fake.download)
 
         # Assert
+        self.assertEqual(SUM_NOTICE, output.getvalue())
         self.assertEqual(([{"file": "unit.trx", "sha256": "d" * 64}], (9, 1)),
                          (entries[0]["evidence"]["quality"]["tests"][0]["results"],
                           (entries[0]["evidence"]["quality"]["tests"][0]["passed"],

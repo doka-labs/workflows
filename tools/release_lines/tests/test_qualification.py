@@ -1,3 +1,5 @@
+import contextlib
+import io
 import json
 import tempfile
 import unittest
@@ -973,11 +975,15 @@ class PullRequestCommandAuthorityTests(unittest.TestCase):
         # Act
         with patch.dict(cli.os.environ, environment, clear=True), \
                 patch.object(cli, "GitHub", return_value=api), \
-                patch.object(cli.qualification, "pr_predicate", return_value=(TREE, {})) as predicate:
+                patch.object(cli.qualification, "pr_predicate", return_value=(TREE, {})) as predicate, \
+                contextlib.redirect_stdout(io.StringIO()) as output, \
+                contextlib.redirect_stderr(io.StringIO()) as errors:
             code = main(["pr-qualification", "--root", str(root), "--output", str(root)])
 
         # Assert
         self.assertNotEqual(0, code)
+        self.assertIn("::error::Without a release policy on main, only main accepts pull requests.",
+                      output.getvalue() + errors.getvalue())
         predicate.assert_not_called()
 
     def _api_without_policy_on_main(self):
