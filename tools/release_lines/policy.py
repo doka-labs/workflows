@@ -26,6 +26,7 @@ POLICY_FIELDS = {"schemaVersion", "revision", "repository", "authorityRef", "rel
 RELEASE_FIELDS = {"workflowPath", "environment", "packages", "metadata", "packageRules"}
 METADATA_FIELDS = {"authors", "license", "projectUrl"}
 LICENSE_FIELDS = {"type", "value"}
+PACKAGE_LICENSES = "packageLicenses"
 PACKAGE_RULE_FIELDS = {"tags", "description", "rootLicense", "xmlDocumentation"}
 TOOLCHAIN_FIELDS = {"frameworkPackages", "majorCeilingPackages", "coherentGroups", "lockfiles", "expectedLockfiles",
                     "versionPrefix", "coupling"}
@@ -318,21 +319,40 @@ def _author(value: Any) -> bool:
             and "," not in value and ";" not in value and all(ord(character) >= 32 for character in value))
 
 
-def _metadata(value: Any) -> None:
+def _license(value: Any, label: str) -> None:
+    """Validate one license as pack writes it to the nuspec: an SPDX expression or a file in the package."""
+    license_value = _object(value, LICENSE_FIELDS, label)
+    kind = _choice(license_value["type"], ("expression", "file"), f"{label} type")
+    pattern = LICENSE_EXPRESSION if kind == "expression" else LICENSE_FILE
+    if not isinstance(license_value["value"], str) or pattern.fullmatch(license_value["value"]) is None:
+        raise PolicyError(f"{label} value must be an SPDX license expression for type expression "
+                          "or a relative path inside the package for type file.")
+
+
+def _metadata(value: Any, packages: list[str]) -> None:
     """Validate the package metadata every release package must carry."""
-    metadata = _object(value, METADATA_FIELDS, "Release metadata")
+    optional = {PACKAGE_LICENSES} if isinstance(value, dict) and PACKAGE_LICENSES in value else set()
+    metadata = _object(value, METADATA_FIELDS | optional, "Release metadata")
     authors = metadata["authors"]
     if (not isinstance(authors, list) or not authors or not all(_author(author) for author in authors)
             or len(set(authors)) != len(authors)):
         raise PolicyError("Release metadata authors must be a list of distinct single-line names without commas "
                           "or semicolons, each of at most 256 characters.")
 
-    license_value = _object(metadata["license"], LICENSE_FIELDS, "Release metadata license")
-    kind = _choice(license_value["type"], ("expression", "file"), "Release metadata license type")
-    pattern = LICENSE_EXPRESSION if kind == "expression" else LICENSE_FILE
-    if not isinstance(license_value["value"], str) or pattern.fullmatch(license_value["value"]) is None:
-        raise PolicyError("Release metadata license value must be an SPDX license expression for type expression "
-                          "or a relative path inside the package for type file.")
+    _license(metadata["license"], "Release metadata license")
+    if optional:
+        licenses = metadata[PACKAGE_LICENSES]
+        if not isinstance(licenses, dict) or not licenses:
+            raise PolicyError("Release metadata packageLicenses must be a nonempty object of package IDs.")
+
+        # WHY: An entry for a package the release does not contain would never be compared with a nuspec.
+        unknown = sorted(set(licenses) - set(packages))
+        if unknown:
+            raise PolicyError("Release metadata packageLicenses names packages outside release.packages: "
+                              f"{', '.join(unknown)}.")
+
+        for package_id, package_license in licenses.items():
+            _license(package_license, f"Release metadata packageLicenses {package_id} license")
 
     if not isinstance(metadata["projectUrl"], str) or PROJECT_URL.fullmatch(metadata["projectUrl"]) is None:
         raise PolicyError("Release metadata projectUrl must be an https URL.")
@@ -377,7 +397,7 @@ def validate_policy(value: Any, *, repository: str | None = None) -> dict:
     # WHY: The package IDs let the preflight prove the version unused on nuget.org before the long test runs
     # (NestedSet's check_unused_version) and let the candidate reject unexpected packages.
     _strings(release["packages"], re.compile(r"[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*\Z"), "Release packages")
-    _metadata(release["metadata"])
+    _metadata(release["metadata"], release["packages"])
     _package_rules(release["packageRules"])
 
     _toolchain(policy["toolchain"])

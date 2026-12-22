@@ -13,6 +13,15 @@ entries stay under Unreleased.
 
 ## [Unreleased]
 
+### Added
+
+- `release.metadata` of `.github/release-policy.json` accepts the optional
+  `packageLicenses`: the license a single package must carry instead of
+  `license`, for example `MIT AND Unicode-3.0` for a package that also ships
+  third-party data. It names only packages of `release.packages`. Policies
+  without the field are checked as before. Earlier readers reject the field,
+  so update the workflow and publication action pins first.
+
 ### Changed
 
 - Change Scope treats new content of an existing image below a declared path

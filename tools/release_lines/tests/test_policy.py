@@ -147,6 +147,62 @@ class ValidatePolicyTests(unittest.TestCase):
         # Assert
         self.assertIn("license type must be one of: expression, file", str(raised.exception))
 
+    def test_package_license_of_a_release_package_passes(self):
+        # Arrange
+        value = example()
+        package_id = value["release"]["packages"][0]
+        licenses = {package_id: {"type": "expression", "value": "MIT AND Unicode-3.0"}}
+        value["release"]["metadata"]["packageLicenses"] = licenses
+
+        # Act
+        validated = policy.validate_policy(value)
+
+        # Assert
+        self.assertEqual(licenses, validated["release"]["metadata"]["packageLicenses"])
+
+    def test_package_license_of_an_unknown_package_fails(self):
+        # Arrange
+        value = example()
+        value["release"]["metadata"]["packageLicenses"] = {"Other.Package": {"type": "expression", "value": "MIT"}}
+
+        # Act
+        with self.assertRaises(policy.PolicyError) as raised:
+            policy.validate_policy(value)
+
+        # Assert
+        self.assertIn("names packages outside release.packages: Other.Package", str(raised.exception))
+
+    def test_package_licenses_without_an_entry_fail(self):
+        for licenses in ({}, [], None):
+            with self.subTest(licenses=licenses):
+                # Arrange
+                value = example()
+                value["release"]["metadata"]["packageLicenses"] = licenses
+
+                # Act
+                with self.assertRaises(policy.PolicyError) as raised:
+                    policy.validate_policy(value)
+
+                # Assert
+                self.assertIn("packageLicenses must be a nonempty object", str(raised.exception))
+
+    def test_invalid_package_license_fails(self):
+        cases = (({"type": "expression", "value": "(MIT)"}, "license value must be an SPDX license expression"),
+                 ({"type": "url", "value": "MIT"}, "license type must be one of: expression, file"),
+                 ({"value": "MIT"}, "exactly these fields: type, value"))
+        for package_license, message in cases:
+            with self.subTest(license=package_license):
+                # Arrange
+                value = example()
+                value["release"]["metadata"]["packageLicenses"] = {value["release"]["packages"][0]: package_license}
+
+                # Act
+                with self.assertRaises(policy.PolicyError) as raised:
+                    policy.validate_policy(value)
+
+                # Assert
+                self.assertIn(message, str(raised.exception))
+
     def test_project_url_other_than_https_fails(self):
         for url in ("http://doka-labs.github.io/Example/", "https://", "doka-labs.github.io/Example/", ""):
             with self.subTest(url=url):

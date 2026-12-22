@@ -364,6 +364,35 @@ class PackageInventoryTests(unittest.TestCase):
                 # Assert
                 self.assertIn("names other authors than release.metadata.authors", str(raised.exception))
 
+    def test_package_with_its_own_license_passes(self):
+        # Arrange
+        metadata = {**METADATA, "packageLicenses": {"Doka.Data": {"type": "expression",
+                                                                  "value": "MIT AND Unicode-3.0"}}}
+
+        def setup(root):
+            write_package(root, "Doka.Core")
+            write_package(root, "Doka.Data",
+                          license_element='<license type="expression">MIT AND Unicode-3.0</license>')
+
+        # Act
+        inventory = self.inventory(setup, metadata=metadata)
+
+        # Assert
+        self.assertEqual(["Doka.Core", "Doka.Data"], [item["id"] for item in inventory])
+
+    def test_package_that_differs_from_its_own_license_fails(self):
+        # Arrange
+        metadata = {**METADATA, "packageLicenses": {"Doka.Core": {"type": "expression",
+                                                                  "value": "MIT AND Unicode-3.0"}}}
+
+        # Act
+        with self.assertRaises(packages.PackageError) as raised:
+            self.inventory(lambda root: write_package(root, "Doka.Core"), metadata=metadata)
+
+        # Assert
+        self.assertIn("declares another license than release.metadata.packageLicenses for Doka.Core",
+                      str(raised.exception))
+
     def test_license_file_named_by_the_policy_passes(self):
         # Arrange
         metadata = {**METADATA, "license": {"type": "file", "value": "LICENSE.txt"}}

@@ -2,7 +2,7 @@
 
 A product repository describes its release lines, toolchain rules, scheduled
 workloads and qualification gates in `.github/release-policy.json`;
-`examples/release-policy.json` shows every field. The tools in
+`examples/release-policy.json` shows every required field. The tools in
 `tools/release_lines/` validate it strictly: exactly the documented fields, no
 duplicate keys, a regular file of at most 1 MiB, and `repository` equal to the
 repository of the run.
@@ -11,7 +11,18 @@ repository of the run.
 `license` (`{"type": "expression", "value": "<SPDX expression>"}` or
 `{"type": "file", "value": "<path in the package>"}`) and the `projectUrl`
 every release package must carry; the package check compares each package's
-nuspec with them. `release.packageRules` states for `tags`, `description`,
+nuspec with them. The optional `packageLicenses` maps a package ID of
+`release.packages` to the license that package must carry instead, for a
+package that also ships third-party data:
+
+```json
+"license": {"type": "expression", "value": "MIT"},
+"packageLicenses": {
+  "Example.Data": {"type": "expression", "value": "MIT AND Unicode-3.0"}
+}
+```
+
+`release.packageRules` states for `tags`, `description`,
 `rootLicense` and `xmlDocumentation` whether the package check requires tags,
 an own description (not the SDK's `Package Description`), `LICENSE` at the
 package root and an XML documentation file next to every assembly under

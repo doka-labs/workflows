@@ -97,10 +97,14 @@ def check_metadata(record: ElementTree.Element, entries: dict[str, bytes], name:
     authors = [author.strip() for author in (record.findtext("{*}authors") or "").split(",")]
     require(authors == metadata["authors"], f"{name} names other authors than release.metadata.authors.")
     license_node = record.find("{*}license")
-    expected = metadata["license"]
+    # WHY: A package that also ships third-party data declares the licenses of that data next to its own.
+    package_id = record.findtext("{*}id")
+    own = metadata.get("packageLicenses", {}).get(package_id)
+    expected = metadata["license"] if own is None else own
+    source = "license" if own is None else f"packageLicenses for {package_id}"
     require(license_node is not None and license_node.get("type") == expected["type"]
             and license_node.text == expected["value"],
-            f"{name} declares another license than release.metadata.license.")
+            f"{name} declares another license than release.metadata.{source}.")
     require(expected["type"] != "file" or expected["value"] in entries,
             f"{name} does not contain its license file {expected['value']}.")
     require(record.findtext("{*}projectUrl") == metadata["projectUrl"],
