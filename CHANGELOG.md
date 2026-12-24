@@ -13,6 +13,26 @@ entries stay under Unreleased.
 
 ## [Unreleased]
 
+## [0.14.0] - 2026-12-24
+
+### Added
+
+- `dependency-review.yml` accepts `additional-license-exceptions`: reviewed
+  packages of the calling repository in addition to `license-exceptions`,
+  whose value still replaces the default list.
+- License exceptions accept Python packages as `pkg:pypi/name@version`, with
+  the normalized name. As for NuGet, an exception applies only to the exact
+  reviewed version.
+
+### Changed
+
+- License exceptions that name two versions of one package fail. Before, the
+  last entry silently applied.
+- A license exception with a percent-encoded name fails. The action would have
+  exempted every version of that package.
+- License exceptions reject invalid package names, version ranges and
+  wildcards even when the package is absent from the dependency comparison.
+
 ## [0.13.0] - 2026-12-22
 
 ### Added

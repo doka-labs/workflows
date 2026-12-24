@@ -216,12 +216,12 @@ flowchart TB
   accTitle: Checks of every change
   accDescr: What workflow lint, dependency review, the scheduled dependency audit and the coverage gate check for a change.
   subgraph lintbox["workflow-lint"]
-    l1["actionlint 1.7.12, checksum-verified"] --> l2["zizmor 1.32.0 from hash-pinned<br/>requirements, offline, persona regular"] --> l3["shellcheck on every tracked *.sh,<br/>severity warning"]
+    l1["actionlint 1.7.12, checksum-verified"] --> l2["zizmor 1.33.1 from hash-pinned<br/>requirements, offline, persona regular"] --> l3["shellcheck on every tracked *.sh,<br/>severity warning"]
   end
 
   subgraph reviewbox["dependency-review"]
     r1["dependency-review-action<br/>fail-on-severity, allow-licenses,<br/>license exceptions as allowed packages"] --> r2{"license exceptions set?"}
-    r2 -- yes --> r3["read the dependency comparison base...head<br/>from the API, every page"] --> r4["an added package that matches an exception<br/>must be NuGet at exactly the reviewed version"]
+    r2 -- yes --> r3["read the dependency comparison base...head<br/>from the API, every page"] --> r4["an added package that matches an exception<br/>must have the same package type<br/>and exactly the reviewed version"]
     r2 -- no --> r5(["done"])
   end
 

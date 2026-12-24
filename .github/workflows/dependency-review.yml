@@ -42,8 +42,9 @@ on:
           Unlicense
       license-exceptions:
         description: >-
-          Comma-separated NuGet package URLs with exact versions (pkg:nuget/Name@1.2.3) whose
-          reviewed license files replace an SPDX expression. Any other version of these packages fails.
+          Comma-separated package URLs with exact versions (pkg:nuget/Name@1.2.3 or pkg:pypi/name@1.2.3) whose
+          licenses were reviewed. Any other version of these packages fails. A value replaces the default list;
+          use additional-license-exceptions to extend it.
         type: string
         # WHY: These packages declare <license type="file"> instead of an SPDX expression in their nuspec on
         # nuget.org, so the action cannot match them against allow-licenses. Their license files were reviewed at
@@ -59,6 +60,12 @@ on:
           pkg:nuget/Microsoft.Data.SqlClient.SNI.runtime@6.0.3,
           pkg:nuget/Microsoft.Identity.Client.NativeInterop@0.20.6,
           pkg:nuget/SQLite@3.53.4
+      additional-license-exceptions:
+        description: >-
+          Reviewed packages of the calling repository in the format of license-exceptions, in addition to that list.
+        type: string
+        # WHY: A caller that copied the default list to extend it would miss later changes of that list.
+        default: ""
 
 permissions:
   contents: read
@@ -69,9 +76,21 @@ jobs:
     permissions:
       contents: read
     runs-on: ${{ inputs.runs-on }}
+
     # WHY: A bound against hangs: the review jobs of MySql and NestedSet took at most 3.4 minutes in 65 successful
     # runs, including the action's wait for snapshots (180 seconds); 10 minutes is their common limit.
     timeout-minutes: 10
+
+    env:
+      # WHY: Both checks must see the same list. Empty strings are falsy, so format adds a comma only when
+      # both inputs are present. The action splits on every comma and would parse an empty entry as a URL.
+      # https://docs.github.com/en/actions/reference/workflows-and-actions/expressions#operators
+      # https://docs.github.com/en/actions/reference/workflows-and-actions/expressions#format
+      # https://github.com/actions/dependency-review-action/blob/bbc44d14a204704ccc493733616cd1e93a0321ec/src/config.ts#L103-L108
+      LICENSE_EXCEPTIONS: >-
+        ${{ inputs.license-exceptions && inputs.additional-license-exceptions
+        && format('{0},{1}', inputs.license-exceptions, inputs.additional-license-exceptions)
+        || inputs.license-exceptions || inputs.additional-license-exceptions }}
 
     # WHY: The action reads the dependency graph through the API; it reads local files only for a config-file
     # (fs.readFileSync in src/config.ts of v5.0.1), which this workflow does not use, so the calling repository is
@@ -79,7 +98,7 @@ jobs:
     steps:
       # WHY: The tool must come from the same commit as this workflow, not from a branch head.
       - name: Check out the review tool
-        if: ${{ inputs.license-exceptions != '' }}
+        if: ${{ env.LICENSE_EXCEPTIONS != '' }}
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: ${{ job.workflow_repository }}
@@ -94,7 +113,7 @@ jobs:
           head-ref: ${{ github.event.pull_request.head.sha }}
           fail-on-severity: ${{ inputs.fail-on-severity }}
           allow-licenses: ${{ inputs.allow-licenses }}
-          allow-dependencies-licenses: ${{ inputs.license-exceptions }}
+          allow-dependencies-licenses: ${{ env.LICENSE_EXCEPTIONS }}
           # WHY: "If enabled, you must give the workflow or job the pull-requests: write permission"; the result
           # is the check itself. https://github.com/actions/dependency-review-action#configuration-options
           comment-summary-in-pr: never
@@ -109,10 +128,9 @@ jobs:
           retry-on-snapshot-warnings-timeout: 180
 
       - name: Require exact license-exception versions
-        if: ${{ inputs.license-exceptions != '' }}
+        if: ${{ env.LICENSE_EXCEPTIONS != '' }}
         env:
           GH_TOKEN: ${{ github.token }}
-          LICENSE_EXCEPTIONS: ${{ inputs.license-exceptions }}
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: >-
