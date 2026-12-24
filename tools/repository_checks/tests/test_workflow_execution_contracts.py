@@ -21,6 +21,43 @@ def command_step(parts, command):
 
 
 class WorkflowExecutionContractTests(unittest.TestCase):
+    def test_dependency_review_joins_only_nonempty_exception_lists(self):
+        # Arrange
+        path = WORKFLOWS / "dependency-review.yml"
+
+        # WHY: The runner evaluates this expression before either check runs. Pin the folded expression
+        # so a missing fallback cannot discard an additional-only list or introduce an empty entry.
+        # https://docs.github.com/en/actions/reference/workflows-and-actions/expressions#operators
+        expected = ("${{ inputs.license-exceptions && inputs.additional-license-exceptions "
+                    "&& format('{0},{1}', inputs.license-exceptions, inputs.additional-license-exceptions) "
+                    "|| inputs.license-exceptions || inputs.additional-license-exceptions }}")
+
+        # Act
+        workflow = path.read_text(encoding="utf-8")
+        value = re.search(r"^      LICENSE_EXCEPTIONS: >-\n((?:        .+\n)+)", workflow, re.MULTILINE)
+
+        # Assert
+        self.assertIsNotNone(value)
+        self.assertEqual(expected, " ".join(line[8:] for line in value[1].splitlines()))
+
+    def test_dependency_review_uses_the_same_exceptions_for_both_checks(self):
+        # Arrange
+        path = WORKFLOWS / "dependency-review.yml"
+        enabled = "if: ${{ env.LICENSE_EXCEPTIONS != '' }}"
+
+        # Act
+        parts = steps(path)
+        checkout = command_step(parts, "actions/checkout@")
+        review = command_step(parts, "actions/dependency-review-action@")
+        guard = command_step(parts, "license_exceptions.py")
+
+        # Assert
+        self.assertIn(enabled, checkout)
+        self.assertIn("allow-dependencies-licenses: ${{ env.LICENSE_EXCEPTIONS }}", review)
+        self.assertIn(enabled, guard)
+        self.assertIn('--exceptions "$LICENSE_EXCEPTIONS"', guard)
+        self.assertNotIn("LICENSE_EXCEPTIONS:", guard)
+
     def test_first_step_can_be_unnamed(self):
         # Arrange
         workflow = ("on:\n  push:\n    tags:\n      - 'v*'\n"
