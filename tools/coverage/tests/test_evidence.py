@@ -11,7 +11,7 @@ from pathlib import Path
 from unittest import mock
 
 from tools.coverage import coverage, evidence
-from tools.coverage.tests.test_coverage import NOW, policy, report
+from tools.coverage.tests.test_coverage import NOW, FakeApi, policy, report
 
 ENVIRONMENT = {"GITHUB_REPOSITORY": "doka-labs/Example", "GITHUB_REPOSITORY_ID": "123456",
                "GITHUB_RUN_ID": "100001", "GITHUB_RUN_ATTEMPT": "2",
@@ -422,6 +422,31 @@ class CommandLineTests(EvidenceTestCase):
                                   str(output), *extra])
 
         return code, output, errors.getvalue()
+
+    def test_pr_evidence_replays_the_effective_floors_and_identifies_the_proposed_policy(self):
+        # Arrange
+        base = policy(line=60, branch=40)
+        api = FakeApi(json.dumps(base).encode("utf-8"))
+        arguments = ("--context", "pull-request", "--base-repository", "doka-labs/Example",
+                     "--base-ref", "refs/heads/main")
+
+        for proposed in (None, 30, 70):
+            with self.subTest(branch=proposed):
+                value = policy(line=40, branch=proposed)
+                expected = policy(line=60, branch=40 if proposed == 30 else proposed)
+                digest = hashlib.sha256(json.dumps(value).encode("utf-8")).hexdigest()
+
+                # Act
+                with mock.patch("tools.release_lines.github.GitHub", return_value=api):
+                    code, output, errors = self.run_gate(value, *arguments)
+
+                document = evidence.parse(output.read_bytes())
+
+                # Assert
+                self.assertEqual(1, code, errors)
+                self.assertEqual("failed", document["evaluation"]["status"])
+                self.assertEqual(expected, document["policy"]["snapshot"])
+                self.assertEqual(digest, document["policy"]["sha256"])
 
     def test_passing_gate_writes_passed_evidence(self):
         # Arrange

@@ -13,6 +13,28 @@ entries stay under Unreleased.
 
 ## [Unreleased]
 
+## [0.14.1] - 2026-12-25
+
+### Fixed
+
+- `coverage-gate.yml` applies the first branch floor of an assembly in the
+  pull request that brings its first branches, as it already did for a
+  critical class. Before, the `null` of the base branch replaced it and the
+  pull request could not pass.
+- A pull request that removes the last branch of an assembly or a critical
+  class passes when it sets the branch floor to `null`. Before, the floor of
+  the base branch stayed in force and failed without branches. A proposed
+  `null` now fails if any branches remain, even at full coverage.
+- The gate requires every package still shipped by the pull request to
+  have a coverage entry of its own. A retained base entry could hide a
+  missing threshold until after the merge.
+
+### Changed
+
+- Pull requests must meet the higher of the existing and proposed numeric
+  coverage floors for each assembly and critical class, separately for
+  lines and branches. Previously a raise took effect only after the merge.
+
 ## [0.14.0] - 2026-12-24
 
 ### Added

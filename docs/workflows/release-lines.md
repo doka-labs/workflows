@@ -201,20 +201,31 @@ branch, so a change cannot lower the thresholds it is checked against:
 
 - The entries (assemblies, critical classes) are the pull request's, so a
   change that adds a package or deletes a project passes its own check.
-- For an entry the base branch already has, the floors of the base branch
-  apply; `evidenceMaxAgeSeconds` and `patch` also come from the base branch.
-  A lowered or raised numeric value therefore takes effect after the merge.
-- If a critical class has a branch floor of `null` on the base branch, set
-  its first positive branch floor in the pull request that first measures
-  branches, for example when updating the pin to include generated code.
-  The gate applies that floor immediately and keeps the base line floor.
-  A numeric floor without measured branches still fails.
+- For an existing assembly or critical class, the higher of the two numeric
+  floors applies separately to lines and branches. A raise takes effect in
+  the pull request. A reduction takes effect only after the merge. For
+  example, raising a branch floor from 80 to 95 fails at 90 percent both
+  before and after the merge. Lowering it from 95 to 80 still requires 95
+  percent in the pull request.
+- `evidenceMaxAgeSeconds` and `patch` still come from the base branch.
+- If an assembly or a critical class has a branch floor of `null` on the
+  base branch, set its first positive branch floor in the pull request that
+  first measures branches, for example with the first branch in the code of
+  a package or when updating the pin to include generated code. The gate
+  applies that floor immediately and uses the higher line floor. A numeric
+  floor without measured branches still fails.
+- If the pull request removes the last branch of an assembly or a critical
+  class, set its branch floor to `null` in the same pull request. The gate
+  accepts it only when the reports measure no branch there. Even a fully
+  covered branch contradicts `null`.
 - An entry of the base branch that the pull request drops stays in force
   while the reports still measure its assembly or class, so the floor of
   existing code cannot be removed in the change it is checked on. Once the
-  code is gone, the entry can go.
-- What the base branch does not have yet, such as the first policy or a new
-  entry, comes with the pull request that adds it; only the review checks it.
+  code is gone, the entry can go. Every package still in `release.packages`
+  must have its own entry in the proposed policy. A retained entry cannot
+  satisfy that requirement after the merge.
+- The gate checks a first policy or a new entry against its own floors.
+  Reviewers decide whether those floors are high enough.
 - The base branch must be protected.
 
 The gate writes `coverage-evidence.json` and uploads it as the artifact named

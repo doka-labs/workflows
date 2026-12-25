@@ -1,7 +1,10 @@
+import contextlib
+import io
 import json
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from tools.coverage import coverage
 
@@ -385,7 +388,7 @@ class BaseThresholdTests(unittest.TestCase):
         self.assertEqual({"name": "Doka.Core", "minimumLinePercent": 90, "minimumBranchPercent": 80},
                          held["assemblies"][0])
 
-    def test_floor_raised_in_the_pull_request_takes_effect_after_the_merge(self):
+    def test_floor_raised_in_the_pull_request_takes_effect_before_the_merge(self):
         # Arrange
         own = policy(line=95)
 
@@ -393,7 +396,7 @@ class BaseThresholdTests(unittest.TestCase):
         held = coverage.protect(own, self.base(policy(line=90)))
 
         # Assert
-        self.assertEqual(90, held["assemblies"][0]["minimumLinePercent"])
+        self.assertEqual(95, held["assemblies"][0]["minimumLinePercent"])
 
     def test_assembly_added_in_the_pull_request_uses_its_own_floor(self):
         # Arrange
@@ -449,8 +452,8 @@ class BaseThresholdTests(unittest.TestCase):
                 self.assertEqual((98, floor, status),
                                  (finding["minimumLinePercent"], finding["minimumBranchPercent"], finding["status"]))
 
-    def test_existing_critical_class_branch_floor_cannot_be_removed_or_changed_in_the_pull_request(self):
-        for floor in (None, 50, 100):
+    def test_critical_class_keeps_null_or_the_higher_numeric_floor(self):
+        for floor, expected in ((None, None), (50, 90), (100, 100)):
             with self.subTest(floor=floor):
                 # Arrange
                 base = policy(critical=[("Doka.Core.Thing", 98)])
@@ -462,7 +465,7 @@ class BaseThresholdTests(unittest.TestCase):
                 held = coverage.protect(own, self.base(base))
 
                 # Assert
-                self.assertEqual(90, held["criticalClasses"][0]["minimumBranchPercent"])
+                self.assertEqual(expected, held["criticalClasses"][0]["minimumBranchPercent"])
 
     def test_age_bound_removed_in_the_pull_request_keeps_the_value_of_the_base_branch(self):
         # Arrange
@@ -645,6 +648,172 @@ class RetainTests(unittest.TestCase):
 
         # Assert
         self.assertEqual(own, held)
+
+
+class BranchFloorTransitionTests(unittest.TestCase):
+    """Runs the gate for every branch floor on main, in the pull request and every kind of measurement."""
+
+    ABSENT = "absent"
+
+    # The measured branches of the subject: none, 90 percent and 60 percent covered.
+    MEASURED = ((0, 0), (9, 10), (6, 10))
+
+    # (floor on main, floor in the pull request) -> whether the gate passes for each entry of MEASURED.
+    EXPECTED = {
+        (ABSENT, ABSENT): (True, True, True),
+        (ABSENT, None): (True, False, False),
+        (ABSENT, 50): (False, True, True),
+        (ABSENT, 80): (False, True, False),
+        (ABSENT, 95): (False, False, False),
+        (None, ABSENT): (True, False, False),
+        (None, None): (True, False, False),
+        (None, 50): (False, True, True),
+        (None, 80): (False, True, False),
+        (None, 95): (False, False, False),
+        (80, ABSENT): (False, True, False),
+        (80, None): (True, False, False),
+        (80, 50): (False, True, False),
+        (80, 80): (False, True, False),
+        (80, 95): (False, False, False),
+    }
+
+    def document(self, kind, floor):
+        # Doka.Other has the same entry on both sides and passes, so only the subject decides the result.
+        value = policy(line=1, branch=1)
+        value["assemblies"][0]["name"] = "Doka.Other"
+
+        if floor != self.ABSENT and kind == "assembly":
+            value["assemblies"].append({"name": "Doka.Core", "minimumLinePercent": 90, "minimumBranchPercent": floor})
+        elif floor != self.ABSENT:
+            value["criticalClasses"].append({"assembly": "Doka.Other", "name": "Doka.Other.Thing",
+                                             "minimumLinePercent": 90, "minimumBranchPercent": floor})
+
+        return value
+
+    def gate(self, kind, base, own, branches, *, context="pull-request", shipped=False, generated=False,
+             line_floors=None):
+        assembly = "Doka.Core" if kind == "assembly" else "Doka.Other"
+        subject = f"{assembly}.Thing" + ("/&lt;Run&gt;d__1" if generated else "")
+        previous = self.document(kind, base)
+        proposed = self.document(kind, own)
+        lines = [(1, 1, *branches)]
+
+        if line_floors:
+            entries = "assemblies" if kind == "assembly" else "criticalClasses"
+            previous[entries][-1]["minimumLinePercent"], proposed[entries][-1]["minimumLinePercent"] = line_floors
+            lines.extend((number, int(number < 10), 0, 0) for number in range(2, 11))
+
+        api = FakeApi(json.dumps(previous).encode("utf-8"))
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "policy.json").write_text(json.dumps(proposed), encoding="utf-8")
+            (root / "subject.cobertura.xml").write_text(
+                report(lines, assembly=assembly, class_name=subject), encoding="utf-8")
+            (root / "other.cobertura.xml").write_text(
+                report([(1, 1, 2, 2)], assembly="Doka.Other", class_name="Doka.Other.Rest",
+                       source="/w/src/Other/Rest.cs"), encoding="utf-8")
+
+            arguments = ["--reports", directory, "--policy", str(root / "policy.json"), "--context", context]
+            if context == "pull-request":
+                arguments.extend(["--base-repository", "doka-labs/example", "--base-ref", "refs/heads/main"])
+            elif context == "release-candidate":
+                arguments.extend(["--release-version", "1.0.0"])
+
+            if shipped:
+                release = root / "release.json"
+                release.write_text(json.dumps({"release": {"packages": [assembly]}}), encoding="utf-8")
+                arguments.extend(["--release-policy", str(release)])
+
+            errors = io.StringIO()
+            with mock.patch("tools.release_lines.github.GitHub", return_value=api), \
+                    contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(errors):
+                code = coverage.main(arguments)
+
+        return code, errors.getvalue()
+
+    def test_gate_result_of_every_branch_floor_transition(self):
+        # Arrange
+        for kind in ("assembly", "class"):
+            for (base, own), results in self.EXPECTED.items():
+                for branches, passes in zip(self.MEASURED, results, strict=True):
+                    with self.subTest(kind=kind, base=base, own=own, branches=branches):
+                        # Act
+                        code, errors = self.gate(kind, base, own, branches)
+
+                        # Assert
+                        self.assertEqual(0 if passes else 1, code, errors)
+                        self.assertEqual(passes, errors == "")
+                        if not passes:
+                            self.assertIn("branch", errors)
+
+    def test_ninety_percent_line_coverage_is_checked_against_both_policies_only_in_the_pr(self):
+        # Arrange
+        cases = ((80, 95, 1, 1), (95, 80, 1, 0), (90, 90, 0, 0))
+
+        for kind in ("assembly", "class"):
+            for base, own, before, after in cases:
+                for context in ("pull-request", "branch", "release-candidate"):
+                    with self.subTest(kind=kind, context=context, base=base, own=own):
+                        # Act
+                        code, errors = self.gate(kind, None, None, (0, 0), context=context, line_floors=(base, own))
+
+                        # Assert
+                        self.assertEqual(before if context == "pull-request" else after, code, errors)
+                        if code:
+                            self.assertIn("line coverage 90.00% is below 95.00%", errors)
+
+    def test_after_merge_only_the_merged_policy_applies(self):
+        # Arrange
+        for context in ("branch", "release-candidate"):
+            for kind in ("assembly", "class"):
+                for (base, own), results in self.EXPECTED.items():
+                    merged_results = self.EXPECTED[self.ABSENT, own]
+                    for branches, before, after in zip(self.MEASURED, results, merged_results, strict=True):
+                        with self.subTest(context=context, kind=kind, base=base, own=own, branches=branches):
+                            # Act
+                            code, errors = self.gate(kind, base, own, branches, context=context)
+
+                            # Assert
+                            self.assertEqual(0 if after else 1, code, errors)
+                            if before:
+                                self.assertEqual(0, code, errors)
+
+    def test_retained_entry_cannot_supply_a_missing_shipped_threshold(self):
+        # Arrange
+        for context in ("pull-request", "branch", "release-candidate"):
+            with self.subTest(context=context):
+                # Act
+                code, errors = self.gate("assembly", 80, self.ABSENT, (9, 10), context=context, shipped=True)
+
+                # Assert
+                self.assertEqual(1, code)
+                self.assertIn("Shipped assemblies without a coverage threshold: Doka.Core", errors)
+
+    def test_null_rejects_even_fully_covered_generated_branches(self):
+        # Arrange
+        for context in ("pull-request", "branch", "release-candidate"):
+            with self.subTest(context=context):
+                # Act
+                code, errors = self.gate("class", 80, None, (2, 2), context=context, generated=True)
+
+                # Assert
+                self.assertEqual(1, code)
+                self.assertIn("critical class Doka.Other.Thing has instrumented branches", errors)
+
+    def test_only_coverage_below_the_floor_of_main_leaves_a_pull_request_without_a_passing_floor(self):
+        # Arrange
+        floors = {own for _, own in self.EXPECTED}
+
+        for kind in ("assembly", "class"):
+            for base in (self.ABSENT, None, 80):
+                for branches in self.MEASURED:
+                    with self.subTest(kind=kind, base=base, branches=branches):
+                        # Act
+                        passing = [own for own in floors if self.gate(kind, base, own, branches)[0] == 0]
+
+                        # Assert
+                        self.assertEqual(base != 80 or branches != (6, 10), bool(passing))
 
 
 class FloorBoundaryTests(unittest.TestCase):
