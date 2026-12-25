@@ -185,7 +185,7 @@ def build(merged: dict[str, dict[tuple[str, str, int], Line]], policy: dict, shi
                         "criticalClasses": CRITICAL_CLASSES,
                         "reports": sorted(inventory, key=lambda item: item["file"])},
         # WHY: sha256 names the policy file of the measured checkout; snapshot is the policy the gate enforced,
-        # which on a pull request carries the base branch's values (coverage.protect).
+        # including the higher numeric floors and retained entries on a PR (coverage.protect and coverage.retain).
         "policy": {"sha256": hashlib.sha256(policy_bytes).hexdigest(), "snapshot": policy,
                    "shippedAssemblies": sorted(shipped)},
         "sources": sorted(sources.values(), key=lambda item: int(item["id"][1:])),

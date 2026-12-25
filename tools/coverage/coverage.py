@@ -2,8 +2,8 @@
 
 The union of the gates of MySql (eng/tools/.../CoverageGate), SafeMigrations
 (eng/verify-coverage.py) and NestedSet (eng/verify-coverage.py). The policy is
-`.github/coverage-policy.json` in the product repository. On a pull request the
-thresholds that the base branch already declares come from the base branch.
+`.github/coverage-policy.json` in the product repository. A pull request must
+meet both the existing and proposed numeric floors for each retained entry.
 """
 
 from __future__ import annotations
@@ -197,7 +197,7 @@ def base_thresholds(data: bytes | str) -> dict:
 
 
 def protect(policy: dict, base: dict | None) -> dict:
-    """Keep the base thresholds while allowing the first branch floor of a critical class."""
+    """Protect numeric floors and check the proposed branch structure of assemblies and critical classes."""
     # WHY: The first policy itself arrives through a pull request, as the first release policy does (check_pr_base
     # in tools/release_lines/policy.py); without a policy on the base branch there is nothing to hold it to.
     if base is None:
@@ -205,27 +205,31 @@ def protect(policy: dict, base: dict | None) -> dict:
 
     # WHY: The entries are the pull request's, so a change that adds a package or deletes a project can pass its own
     # check (package-check.yml of 0.7.0 used the packages of main and such a pull request could never pass). The
-    # numeric floors of an existing entry come from the base branch, so lowering a floor takes effect only
-    # after the merge. regression is not replaced: only the release run of a merged commit reads it.
+    # regression block is read only by the release run of a merged commit.
     result = copy.deepcopy(policy)
     result["evidenceMaxAgeSeconds"] = base["evidenceMaxAgeSeconds"]
+
     assemblies = {entry["name"]: entry for entry in base["assemblies"]}
     classes = {(entry["assembly"], entry["name"]): entry for entry in base["criticalClasses"]}
-    for entry in result["assemblies"]:
-        entry.update(copy.deepcopy(assemblies.get(entry["name"], {})))
+    held = [(entry, assemblies.get(entry["name"])) for entry in result["assemblies"]]
+    held += [(entry, classes.get((entry["assembly"], entry["name"]))) for entry in result["criticalClasses"]]
 
-    for entry in result["criticalClasses"]:
-        previous = classes.get((entry["assembly"], entry["name"]))
+    for entry, previous in held:
         if previous is None:
             continue
 
-        # WHY: GraphCostExpansion`4 has 0 branches of its own and 12 in generated code. Keeping null would
-        # reject even 12/12 in the very pull request that starts counting them. Use its first positive floor
-        # immediately. measure() still rejects a missing floor on branches and a floor without branches.
+        # WHY: A lower floor must not approve its own change. Ignoring a higher one would let the same
+        # measurement pass the pull request and fail immediately after merge. See BranchFloorTransitionTests.
+        entry["minimumLinePercent"] = max(previous["minimumLinePercent"], entry["minimumLinePercent"])
+
+        # WHY: null declares that there are no branches. Keep the proposed declaration when either side
+        # is null so measure() checks the first branches (Scim.Sqlite) or the removal of the last one.
+        # Replacing a proposed null with the old number would hide even fully covered generated branches.
+        # https://github.com/doka-labs/Doka.Scim/pull/3
         # https://github.com/doka-labs/Doka.EntityFrameworkCore.Graph/releases/download/v10.0.0/coverage-evidence.json
-        entry["minimumLinePercent"] = previous["minimumLinePercent"]
-        if previous["minimumBranchPercent"] is not None:
-            entry["minimumBranchPercent"] = previous["minimumBranchPercent"]
+        before, proposed = previous["minimumBranchPercent"], entry["minimumBranchPercent"]
+        if before is not None and proposed is not None:
+            entry["minimumBranchPercent"] = max(before, proposed)
 
     if "patch" in base:
         result["patch"] = copy.deepcopy(base["patch"])
@@ -265,6 +269,13 @@ def retain(policy: dict, base: dict | None, merged: dict[str, dict[tuple[str, st
             result["criticalClasses"].append(copy.deepcopy(entry))
 
     return result
+
+
+def class_lines(merged: dict[str, dict[tuple[str, str, int], Line]], entry: dict, *,
+                generated: bool = True) -> list[Line]:
+    """Return the measured lines that count toward a critical class."""
+    return [line for (_, name, _), line in merged.get(entry["assembly"], {}).items()
+            if in_class(name, entry["name"], generated=generated)]
 
 
 def read_base_policy(api, repository: str, base_ref: str) -> dict | None:
@@ -438,6 +449,14 @@ def measure(label: str, lines: list[Line], line_floor: float, branch_floor: floa
             f"({branch_percent:.2f}%)"), errors
 
 
+def require_shipped_thresholds(policy: dict, shipped: list[str]) -> None:
+    """Require an explicit coverage entry for each package in release.packages."""
+    names = {entry["name"] for entry in policy["assemblies"]}
+    unmeasured = sorted(set(shipped) - names)
+    if unmeasured:
+        raise CoverageError(f"Shipped assemblies without a coverage threshold: {', '.join(unmeasured)}.")
+
+
 def evaluate(merged: dict[str, dict[tuple[str, str, int], Line]], policy: dict, shipped: list[str], *,
              generated: bool = True) -> dict:
     """Check all thresholds and return the summary lines and one finding per assembly and critical class.
@@ -445,10 +464,7 @@ def evaluate(merged: dict[str, dict[tuple[str, str, int], Line]], policy: dict, 
     Without generated, a critical class counts only the lines reported under its own name, as the gate did before
     it included the classes compiled from the class's async methods and iterators.
     """
-    names = {entry["name"] for entry in policy["assemblies"]}
-    unmeasured = sorted(set(shipped) - names)
-    if unmeasured:
-        raise CoverageError(f"Shipped assemblies without a coverage threshold: {', '.join(unmeasured)}.")
+    require_shipped_thresholds(policy, shipped)
 
     summary, findings = [], []
 
@@ -470,8 +486,7 @@ def evaluate(merged: dict[str, dict[tuple[str, str, int], Line]], policy: dict, 
         finding("COVERAGE_ASSEMBLY_THRESHOLD", entry, None, lines, problems + failures)
 
     for entry in policy["criticalClasses"]:
-        lines = [line for (source, name, number), line in merged.get(entry["assembly"], {}).items()
-                 if in_class(name, entry["name"], generated=generated)]
+        lines = class_lines(merged, entry, generated=generated)
         if not lines:
             finding("COVERAGE_CLASS_THRESHOLD", entry, entry["name"], lines,
                     [f"The reports have no class {entry['name']}."])
@@ -543,15 +558,19 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("--evidence-out and --patch-base need --repository-root.")
 
     try:
-        own = load_policy(args.policy)
-        policy, base = own, None
+        policy = load_policy(args.policy)
+        shipped = shipped_assemblies(args.release_policy)
+        base = None
+
         if args.base_repository is not None:
             from tools.release_lines.github import GitHub
 
+            # WHY: retain() can restore a measured entry only for this PR. A still-shipped package
+            # needs its own entry after merge too. See test_retained_entry_cannot_supply_a_missing_shipped_threshold.
+            require_shipped_thresholds(policy, shipped)
             base = read_base_policy(GitHub(), args.base_repository, args.base_ref)
-            policy = protect(own, base)
+            policy = protect(policy, base)
 
-        shipped = shipped_assemblies(args.release_policy)
         inventory: list[dict] = []
         now = time.time()
         merged = read_reports(args.reports, policy, now, checkout_roots=tuple(args.checkout_root),

@@ -3,8 +3,8 @@ name: Coverage Gate
 # Merges the Cobertura reports of this run and enforces the thresholds of the
 # caller's .github/coverage-policy.json: per assembly and per critical class,
 # every shipped assembly measured, no empty report. On a pull request the
-# thresholds the base branch already declares come from the base branch. The
-# measurement and its evaluation are uploaded as coverage evidence.
+# higher numeric floor applies for each metric. A null branch floor requires
+# branch-free code. The measurement and its evaluation are uploaded as coverage evidence.
 
 on:
   workflow_call:
