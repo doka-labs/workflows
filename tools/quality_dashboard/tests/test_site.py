@@ -722,15 +722,17 @@ class PlanTests(unittest.TestCase):
                          str(raised.exception))
 
     def test_maintenance_release_also_builds_the_owner_in_the_owners_recorded_configuration(self):
-        # Arrange
-        api = ReleaseApi([release("v1.0.1"), release("v2.0.0", 2)], ENABLED)
+        for settings in (ENABLED, {**ENABLED, "reportLinkHosts": ["github.com"]}):
+            with self.subTest(settings=settings):
+                # Arrange
+                api = ReleaseApi([release("v1.0.1"), release("v2.0.0", 2)], settings)
 
-        # Act
-        builds = self.plan(api, "v1.0.1")
+                # Act
+                builds = self.plan(api, "v1.0.1")
 
-        # Assert
-        self.assertEqual([{"tag": "v1.0.1", "configuration": "Release", "role": "released"},
-                          {"tag": "v2.0.0", "configuration": "Shipping", "role": "owner"}], builds)
+                # Assert
+                self.assertEqual([{"tag": "v1.0.1", "configuration": "Release", "role": "released"},
+                                  {"tag": "v2.0.0", "configuration": "Shipping", "role": "owner"}], builds)
 
     def test_owner_without_a_recorded_configuration_is_built_in_the_callers(self):
         # Arrange
@@ -933,6 +935,9 @@ class DeploymentTests(StageTestCase):
             ({**ENABLED, "publishSourceText": True}, ENABLED, 1),
             (ENABLED, {**ENABLED, "publishSourceText": True}, 1),
             (ENABLED, {**ENABLED, "includePrereleases": False}, 1),
+            (ENABLED, {**ENABLED, "reportLinkHosts": ["github.com"]}, 1),
+            ({**ENABLED, "reportLinkHosts": ["github.com"]}, ENABLED, 1),
+            ({**ENABLED, "reportLinkHosts": ["github.com"]}, {**ENABLED, "reportLinkHosts": ["github.com"]}, 0),
             (ENABLED, command.config.DISABLED, 1),
             (command.config.DISABLED, ENABLED, 1),
             (ENABLED, None, 1),

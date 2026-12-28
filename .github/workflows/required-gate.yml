@@ -1,9 +1,8 @@
 name: Required Gate
 
-# The aggregate check a branch ruleset requires. It passes only when every job
-# the caller needs succeeded, or was skipped for a documentation-only change and
-# is listed in skippable. Call it with `if: always()` so it also reports when a
-# needed job failed.
+# The aggregate check a branch ruleset requires. Every needed job must succeed
+# unless its skip is allowed for the current scope. Call with `if: always()`
+# so the gate reports failed or skipped dependencies too.
 
 on:
   workflow_call:
@@ -18,6 +17,10 @@ on:
         default: full
       skippable:
         description: JSON list of needed jobs that a documentation-only change may skip.
+        type: string
+        default: "[]"
+      reduced-skippable:
+        description: JSON subset of skippable that a reduced change may skip.
         type: string
         default: "[]"
       runs-on:
@@ -50,12 +53,13 @@ jobs:
           persist-credentials: false
 
       # WHY: "A job that is skipped will report its status as Success" even for a required check, so a skipped job
-      # passes only here, by name and for a documentation-only change. The inputs travel through the environment,
-      # never into the script. https://docs.github.com/en/actions/how-tos/write-workflows/choose-when-workflows-run/control-jobs-with-conditions
+      # passes only here, by name and for the declared scope. The inputs travel through the environment.
+      # https://docs.github.com/en/actions/how-tos/write-workflows/choose-when-workflows-run/control-jobs-with-conditions
       - name: Require every needed job
         working-directory: .workflows
         env:
           GATE_RESULTS: ${{ inputs.results }}
           GATE_SKIPPABLE: ${{ inputs.skippable }}
+          GATE_REDUCED_SKIPPABLE: ${{ inputs.reduced-skippable }}
           GATE_SCOPE: ${{ inputs.scope }}
         run: python3 -E -s -m tools.change_scope gate --scope "$GATE_SCOPE"

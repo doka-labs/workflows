@@ -29,8 +29,9 @@ from tools.release_lines import attestation, report_delivery
 from tools.release_lines import policy as policies
 from tools.release_lines.github import GitHubError
 
-# WHY: A bound against an endless walk; each step is one merged documentation-only pull request.
-MAX_DOCUMENTATION_CHAIN = 50
+# WHY: Preserve the existing bound on signed tree lookups, including the final full tree.
+# docs/workflows/pull-requests.md
+MAX_QUALIFICATION_TREES = 50
 TRX_FAILURES = ("failed", "error", "timeout", "aborted", "passedButRunAborted", "notRunnable", "disconnected")
 TRX_FAILED_OUTCOMES = ("Failed", "Error", "Timeout", "Aborted")
 TRX_NAMESPACE = "{http://microsoft.com/schemas/VisualStudio/TeamTest/2010}"
@@ -136,14 +137,18 @@ def pr_predicate(api, policy: dict, environment: dict, event: dict, root: Path) 
     gates = require_gate_jobs(run_jobs(api, policy["repository"], environment["GITHUB_RUN_ID"]), names)
     tree = git_tree(root, merge)
     base_sha = pull.get("base", {}).get("sha", "")
-    # WHY: The scope is computed here from the tested merge commit and its base, not taken from the caller, so a
-    # documentation-only attestation always means a change the release qualification can recompute.
+
+    # WHY: Recompute both partial scopes from the tested merge commit. The release checks the same tree pair.
+    # https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#pull_request
     try:
         scope = change_scope.classify(root, base_sha, merge)["scope"]
     except change_scope.ScopeError as error:
         raise QualificationError(f"Cannot classify the pull request change: {error}") from error
 
-    return tree, {"schemaVersion": 1, "repository": policy["repository"], "pullRequest": pull.get("number"),
+    # WHY: Keep the published docs/full contract and existing consumers on v1. Only reduced needs a new type.
+    # docs/predicates/pr-qualification-v1.md, docs/predicates/pr-qualification-v2.md
+    version = 2 if scope == "reduced" else 1
+    return tree, {"schemaVersion": version, "repository": policy["repository"], "pullRequest": pull.get("number"),
                   "baseRef": base, "baseSha": base_sha, "baseTree": git_tree(root, base_sha),
                   "headSha": pull.get("head", {}).get("sha"), "mergeCommit": merge, "tree": tree,
                   "workflow": path, "scope": scope, "gates": gates}
@@ -412,73 +417,190 @@ def check_tests(trx_files: list[Path], projects: dict[str, str], skip_projects: 
     return [{"assembly": name, **item} for name, item in sorted(summary.items())]
 
 
-def documentation_chain(root: Path, repository: str, tree: str, source_ref: str, workflow: str, *,
-                        verify=attestation.verify) -> tuple[dict, list[str]]:
-    """Return the full pull request qualification behind the tree and the documentation-only trees on the way."""
-    chain, current = [], tree
+def first_parent_history(root: Path, commit: str) -> dict[str, tuple[int, str]]:
+    """Index the candidate and its first parents by commit, with distance and tree."""
+    if not attestation.TREE.fullmatch(commit):
+        raise QualificationError(f"Invalid candidate commit {commit}.")
+
+    # WHY: Git stops at a shallow boundary. Any visible strict first parent is closer than all
+    # hidden ancestors, so even a shallow checkout can prove a complete chain to a full run.
+    # https://git-scm.com/docs/shallow
+    # A merge's other parents belong to the topic branch. A rebase can put several commits
+    # between the signed base and the tested tree. Read both hashes once for all protected workflows.
+    # https://git-scm.com/docs/git-rev-list#Documentation/git-rev-list.txt---first-parent
+    # https://git-scm.com/docs/pretty-formats
+    # https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/configuring-pull-request-merges/about-merge-methods-on-github
+    command = ["git", "--no-replace-objects", "-C", str(root), "rev-list", "--first-parent"]
+    result = subprocess.run([*command, "--no-commit-header", "--format=%H %T", commit],
+                            capture_output=True, text=True, timeout=60, check=False)
+    if result.returncode or not result.stdout.startswith(commit + " "):
+        raise QualificationError(f"Cannot read the first-parent history of {commit}.")
+
+    history = {}
+    for distance, line in enumerate(result.stdout.splitlines()):
+        sha, tree = line.split()
+        history[sha] = (distance, tree)
+
+    # WHY: A local replacement can make the checkout present a different tree for the same SHA.
+    # The release subject must agree with the original commit. https://git-scm.com/docs/git-replace
+    if history[commit][1] != git_tree(root, commit):
+        raise QualificationError(f"The checkout tree differs from the original commit {commit}.")
+
+    return history
+
+
+def verify_pr_qualification(subject: Path, repository: str, commit: str, source_ref: str, workflow: str, *,
+                            history: dict[str, tuple[int, str]], names: list[str], api, verify=attestation.verify) -> dict:
+    """Select the closest signed base on the release line across both predicate types."""
+    distance, tree = history[commit]
+
+    # WHY: gh verifies one predicate type at a time. Never interpret a verification error as an absent type.
+    # https://cli.github.com/manual/gh_attestation_verify
+    # https://docs.github.com/en/rest/repos/attestations#list-attestations
+    matching = []
+    outside_line = False
+    for kind in (attestation.PR_QUALIFICATION, attestation.PR_REDUCED):
+        if not attestation.exists(api, repository, subject, kind):
+            continue
+
+        for item in verify(subject, repository, kind):
+            predicate = item["predicate"]
+            if (predicate.get("tree") != tree or predicate.get("repository") != repository
+                    or predicate.get("baseRef") != source_ref or predicate.get("workflow") != workflow):
+                continue
+
+            # WHY: An unmerged revert can attest a previous tree again. Its base is at or ahead of
+            # that previous commit. Only strict first parents move the walk toward the root.
+            # docs/predicates/pr-qualification-v1.md
+            base = predicate.get("baseSha")
+            if not isinstance(base, str) or not attestation.TREE.fullmatch(base):
+                raise QualificationError(f"The qualification of {tree} has no valid baseSha.")
+
+            if base not in history:
+                outside_line = True
+                continue
+
+            if history[base][0] <= distance:
+                continue
+
+            # WHY: v1 never certified a reduced change. The signer is the same for both contracts.
+            # docs/predicates/pr-qualification-v1.md, docs/predicates/pr-qualification-v2.md
+            version = 2 if kind == attestation.PR_REDUCED else 1
+            if (type(predicate.get("schemaVersion")) is not int or predicate["schemaVersion"] != version
+                    or (predicate.get("scope") == "reduced") != (version == 2)):
+                raise QualificationError(f"The qualification of {tree} does not match {kind}.")
+
+            matching.append(item)
+
+    if not matching:
+        if outside_line:
+            raise QualificationError(f"No signed base for {tree} on the first-parent line of {commit}. "
+                                     "If the checkout is shallow, fetch the missing history.")
+
+        raise QualificationError(f"No pull request into {source_ref} qualified tree {tree} with {workflow}.")
+
+    # WHY: Validate the nearest base before considering any gates. A broken step must never
+    # fall back to a more distant full qualification. A signed tree alone does not identify a commit.
+    # docs/predicates/pr-qualification-v1.md
+    closest = min((item["predicate"]["baseSha"] for item in matching), key=lambda sha: history[sha][0])
+    candidates = [item for item in matching if item["predicate"]["baseSha"] == closest]
+
+    # WHY: Only attempts of the same run have a documented order. Independent runs on the same
+    # base must agree on scope and each must prove all required gates. Their IDs carry no chronology.
+    # https://docs.github.com/en/actions/reference/workflows-and-actions/contexts#github-context
+    attempts = {}
+    for item in candidates:
+        run = item["runId"]
+        attempts[run] = max(attempts.get(run, 0), item["attempt"])
+
+    proofs = [item for item in candidates if item["attempt"] == attempts[item["runId"]]]
+    for item in proofs:
+        predicate = item["predicate"]
+        if predicate.get("baseTree") != history[closest][1]:
+            raise QualificationError(f"The signed baseTree of {tree} does not match commit {closest}.")
+
+        if predicate.get("scope") != proofs[0]["predicate"].get("scope"):
+            raise QualificationError(f"Conflicting scopes for {tree} on base {closest}.")
+
+        attested = {gate["name"] for gate in predicate.get("gates", []) if gate.get("conclusion") == "success"}
+        missing = sorted(set(names) - attested)
+        if missing:
+            raise QualificationError(f"The pull request qualification of {workflow} at {tree} lacks gates: "
+                                     f"{', '.join(missing)}.")
+
+    # WHY: The release predicate records one witness. Choose a stable representative only after
+    # all equivalent proofs have passed, independent of the order returned by GitHub.
+    # docs/predicates/release-qualification-v1.md
+    return min(proofs, key=lambda item: item["runId"])
+
+
+def qualification_chain(root: Path, repository: str, commit: str, source_ref: str, workflow: str, names: list[str], *,
+                        history: dict[str, tuple[int, str]], api, verify=attestation.verify) -> tuple[dict, list[dict]]:
+    """Check each attested step back to a full run of this workflow on the same line."""
+    chain = []
+
     with tempfile.TemporaryDirectory(prefix="pr-chain-") as directory:
-        for _ in range(MAX_DOCUMENTATION_CHAIN):
+        for _ in range(MAX_QUALIFICATION_TREES):
+            current = history[commit][1]
             subject = attestation.tree_subject(Path(directory), current)
-            pr = verify_pr_qualification(subject, repository, current, source_ref, workflow, verify=verify)
-            scope = pr["predicate"].get("scope")
+            pr = verify_pr_qualification(subject, repository, commit, source_ref, workflow, history=history,
+                                         names=names, api=api, verify=verify)
+            predicate = pr["predicate"]
+            scope = predicate.get("scope")
             if scope == "full":
                 return pr, chain
 
-            base = pr["predicate"].get("baseTree")
-            if scope != "docs" or not isinstance(base, str):
-                raise QualificationError(f"The pull request qualification of {current} has no valid scope.")
+            base = predicate["baseTree"]
+            if scope not in ("docs", "reduced"):
+                raise QualificationError(f"The pull request qualification of {current} has no valid scope or base.")
 
-            # WHY: The documentation-only claim is recomputed from the trees with this checkout's policy and MSBuild
-            # files; .github/** and MSBuild files are never documentation, so a step cannot change either.
+            # WHY: Changing the policy or MSBuild definitions forces a full run. Each partial step therefore
+            # shares the candidate's rules. Dashboard settings can change, so classify reads both Git objects.
+            # docs/workflows/pull-requests.md
             try:
                 result = change_scope.classify(root, base, current)
             except change_scope.ScopeError as error:
                 raise QualificationError(f"Cannot compare {base} with {current}: {error}") from error
 
-            if result["scope"] != "docs":
-                raise QualificationError(f"The change from {base} to {current} is not documentation only: "
-                                         f"{', '.join(result['nonDocumentation'])}.")
+            if result["scope"] != scope:
+                paths = ", ".join(result["nonDocumentation"])
+                raise QualificationError(f"The change from {base} to {current} was attested as {scope} "
+                                         f"but classified as {result['scope']}: {paths}.")
 
-            chain.append(current)
-            current = base
+            chain.append({"tree": current, "scope": scope})
+            commit = predicate["baseSha"]
 
-    raise QualificationError(f"More than {MAX_DOCUMENTATION_CHAIN} documentation-only pull requests follow the last "
-                             "fully qualified tree.")
-
-
-def verify_pr_qualification(subject: Path, repository: str, tree: str, source_ref: str, workflow: str, *,
-                            verify=attestation.verify) -> dict:
-    """Return the newest qualification of the tree by the workflow for a pull request into the line."""
-    # WHY: Each PR workflow attests only its own gates (pr_predicate), so a gate counts only in an attestation of
-    # the workflow the policy names for it.
-    matching = [item for item in verify(subject, repository, attestation.PR_QUALIFICATION)
-                if item["predicate"].get("tree") == tree and item["predicate"].get("repository") == repository
-                and item["predicate"].get("baseRef") == source_ref and item["predicate"].get("workflow") == workflow]
-    if not matching:
-        raise QualificationError(f"No pull request into {source_ref} qualified tree {tree} with {workflow}.")
-
-    return attestation.latest(matching)
+    raise QualificationError(f"No full qualification within {MAX_QUALIFICATION_TREES} trees.")
 
 
-def protected_gates(root: Path, repository: str, tree: str, source_ref: str, policy: dict, *,
-                    verify=attestation.verify) -> list[dict]:
-    """Return every protected-check gate of the policy with the pull request qualification that attested it."""
+def protected_gates(root: Path, repository: str, commit: str, source_ref: str, policy: dict, *,
+                    api, verify=attestation.verify) -> list[dict]:
+    """Return each protected gate with its full qualification and the steps since that run."""
     gates = []
     protected = {}
     for gate in policy["qualification"]["gates"]:
         if gate["kind"] == "protected-check":
             protected.setdefault(gate["workflow"], []).append(gate["name"])
 
+    if not protected:
+        return []
+
+    history = first_parent_history(root, commit)
     for workflow, names in sorted(protected.items()):
-        pr, chain = documentation_chain(root, repository, tree, source_ref, workflow, verify=verify)
-        attested = {gate["name"] for gate in pr["predicate"].get("gates", []) if gate.get("conclusion") == "success"}
-        missing = sorted(set(names) - attested)
-        if missing:
-            raise QualificationError(f"The pull request qualification of {workflow} lacks gates: {', '.join(missing)}.")
+        pr, chain = qualification_chain(root, repository, commit, source_ref, workflow, names, history=history,
+                                        api=api, verify=verify)
+
+        # WHY: Keep the published meaning and shape of documentationTrees. Only a mixed or reduced chain
+        # needs an additional ordered record. Older releases have neither reduced steps nor the extra field.
+        # docs/predicates/release-qualification-v1.md
+        docs = [step["tree"] for step in chain if step["scope"] == "docs"]
+        evidence: dict = {"documentationTrees": docs}
+        if len(docs) != len(chain):
+            evidence["qualificationSteps"] = chain
 
         gates.extend({"name": name, "kind": "protected-check", "workflow": workflow, "runId": pr["runId"],
                       "attempt": pr["attempt"], "pullRequest": pr["predicate"].get("pullRequest"),
-                      "tree": pr["predicate"].get("tree"), "documentationTrees": chain} for name in names)
+                      "tree": pr["predicate"]["tree"], **evidence} for name in names)
 
     return gates
 
@@ -611,7 +733,7 @@ def qualify(api, environment: dict, root: Path, *, version: str, qualification_o
                                     qualification_only=qualification_only)
     tree = git_tree(root, commit)
     subject = attestation.tree_subject(output, tree)
-    gates = protected_gates(root, repository, tree, source_ref, policy, verify=verify)
+    gates = protected_gates(root, repository, commit, source_ref, policy, api=api, verify=verify)
     produced = [gate["name"] for gate in policy["qualification"]["gates"] if gate["kind"] == "candidate-produced"]
     foreign = sorted(gate["name"] for gate in policy["qualification"]["gates"]
                      if gate["kind"] == "candidate-produced" and gate["workflow"] != workflow_path(environment))

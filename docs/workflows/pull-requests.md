@@ -113,13 +113,14 @@ jobs:
 ## Documentation-only changes
 
 `change-scope.yml` classifies a pull request by `git diff` between its base
-and the tested merge commit. `.github/change-scope.json` is the repository's
-contract: the paths it lists are declared independent of every build, test and
-package. A change is `docs` only when every changed path is declared there and
-the checks below find no dependency; every other change and every other event
-is `full`. Tests check the packages, not the documents: a test or tool of the
-repository must not read a declared path, and the workflow does not search
-source text for one that does. Never documentation, whatever the policy lists:
+and the tested merge commit. A change is `docs` only when every changed path
+matches `documentation` in `.github/change-scope.json` and the checks below
+find no dependency. Other changes are `full` unless the repository opts into
+[reduced checks](#reduced-checks). Events other than pull requests are always
+`full`. The repository declares its documentation independent of every
+skipped build, test and package check. The workflow does not search source
+text for a test or tool that reads a document. Never documentation, whatever
+the policy lists:
 
 - `.github/**` (the policy itself included), `global.json`, source, MSBuild
   (`.csproj`, `.fsproj`, `.vbproj`, `.sqlproj`, `.props`, `.targets`, `.proj`,
@@ -151,6 +152,16 @@ The check also looks for relative paths with a directory component inside
 `Exec` arguments, the first argument of `System.IO.File` calls and `Exists`,
 and transforms such as `@(D->'../../docs/%(N).md')` in task parameters.
 It treats the metadata in this example as a wildcard in the file name.
+
+Since 0.15.0, task parameters also follow simple property references
+such as `../../eng/report/$(Script).py`, including indirect definitions.
+The check considers alternative definitions without evaluating their
+conditions. Excessive expansion forces a full run. For `Exec`, the check
+decodes [MSBuild escapes](https://learn.microsoft.com/visualstudio/msbuild/how-to-escape-special-characters-in-msbuild)
+once before separating arguments. For example, `%22` can quote a path
+and `%2F` can separate directories. These rules also apply when the
+release check recomputes a partial change.
+
 This is a static check. It cannot follow arbitrary shell expansion, execute
 MSBuild functions or inspect programs invoked by a task. Keep paths read
 that way outside the declared documentation patterns.
@@ -163,10 +174,9 @@ The gate still checks other references, including embedded resources,
 task inputs and uses of `@(None)`. Project directories and symbolic links
 stay protected. Adding, removing or renaming a packed image is `full`.
 
-A test that reads a document after all cannot publish anything untested:
-every release run runs every gate again, and so does every `full` CI run: the
-next pull request that changes code, a scheduled run, and a run on a push to
-`main` where the CI has that trigger, as in the example below.
+A new release candidate runs its own product tests even after a `docs`
+change. Scheduled CI and pushes to `main` where the CI has that trigger
+also run the full checks.
 
 ```json
 {
@@ -176,11 +186,10 @@ next pull request that changes code, a scheduled run, and a run on a push to
 ```
 
 A required check whose workflow is skipped by a path filter stays pending and
-blocks the pull request, so the CI workflow always starts; its heavy jobs are
-skipped for `docs` and `required-gate.yml` is the required check. The gate
-passes when every needed job succeeded, or was skipped for a `docs` change and
-is listed in `skippable`. A job that checks the documents themselves, such as
-the decision records or the architecture document, stays out of `skippable`.
+blocks the pull request, so the CI workflow always starts. In this example
+the gate allows only the jobs in `skippable` to skip a `docs` change.
+Checks of the documents themselves, such as the decision records or the
+architecture document, stay out of `skippable`.
 
 ```yaml
 name: CI
@@ -248,15 +257,133 @@ jobs:
 ```
 
 The required check is then `required / Required`. `release-pr-attestation.yml`
-runs after the gate on every pull request, also a `docs` one, and attests the
-scope with the tree of the base commit. The release qualification
-accepts a `docs` attestation only by walking back through those base trees to
-a `full` one of the same workflow and line, recomputing every step with
-`git diff` and the candidate's policy; the release run itself runs every gate
-again.
+runs after the gate on every pull request. It recomputes the scope and
+attests the tested merge tree and its base tree. It signs
+[v1](../predicates/pr-qualification-v1.md) for `docs` and `full`, and
+[v2](../predicates/pr-qualification-v2.md) only for `reduced`.
+
+### How a release finds the qualifying pull requests
+
+The release and local tag checks start at the candidate commit. They
+verify the signed qualifications for its tree, repository, release line
+and calling workflow across both predicate versions. They follow Git's
+[first-parent history](https://git-scm.com/docs/git-rev-list#Documentation/git-rev-list.txt---first-parent).
+At each step the closest signed `baseSha` strictly behind the current
+commit wins. The commit must have the signed `baseTree`, even for a
+`full` qualification. A side branch, the current commit and its
+descendants cannot supply the base.
+
+GitHub tests a [temporary merge commit](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#pull_request).
+Its tree must match the released content. Its SHA can differ after a
+[merge, squash or rebase](https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/configuring-pull-request-merges/about-merge-methods-on-github).
+A rebase can put multiple commits between the base and the final tree.
+The checks follow the signed base across those commits.
+
+For example, A has a full qualification and B adds a report. A revert
+PR tests the tree of A again, with B as its base. While the line is at B,
+the check follows B to A. The revert cannot qualify A because B is ahead
+of A. After the revert merges as C, the check follows C to B to A even
+though C and A have the same tree.
+
+For the selected base, only the highest signed
+[attempt of each run](https://docs.github.com/en/actions/reference/workflows-and-actions/contexts#github-context)
+counts. All those proofs must agree on scope and base tree and each
+must include every required gate. After these checks, the smallest run
+ID identifies one equivalent witness for the release record. Run IDs
+never determine ancestry or which gates pass.
+
+Both checks recompute every `docs` or `reduced` diff against its signed
+base tree. The candidate's policy applies throughout because policy
+changes require a full run. The two dashboard settings files come from
+the trees under comparison. Missing or inconsistent evidence stops the
+check without retrying a more distant base. The chain must reach `full`
+within 50 visits including the full one. A new candidate still needs
+its own tests, packages and any configured reports.
 
 The attestation takes the base line and the gates from the policy on `main`,
 so a pull request cannot drop the gates it is held to. The pull request that
 adds the first policy of a repository is the one exception: while `main` has
 no `.github/release-policy.json`, a pull request into `main` is attested with
 the policy of its checkout.
+
+## Reduced checks
+
+Since 0.15.0 a repository can declare a small set of Python files that need
+their own checks but cannot affect its product tests or packages. Update the
+pins of `change-scope.yml`, `required-gate.yml`, `release-pr-attestation.yml`
+and `release-qualification.yml` together with the caller and policy. Older
+readers reject the extra field. The pull request introducing the policy
+itself runs `full`.
+
+```json
+{
+  "schemaVersion": 1,
+  "documentation": ["docs/**", "README.md", "SUPPORT.md"],
+  "reduced": ["eng/external-testers/report/*.py"]
+}
+```
+
+Keep the policy in a regular file of at most 1 MiB with unique JSON keys.
+Use a nonempty list of distinct relative paths. Each names a Python file
+in a literal subdirectory or ends in `/*.py` for the Python files directly
+in that directory. Literal components start with an ASCII letter, digit
+or underscore and may also contain dots and hyphens after that. No root
+patterns, recursive globs, absolute paths or `..` segments.
+
+In this example a new report module qualifies, but neither a
+nested module nor a JSON file of expected deviations does. Keep any script
+used by a skipped job outside these paths. The project and MSBuild checks
+above still apply, but they cannot detect arbitrary runtime dependencies.
+
+Opting in also allows edits to report titles and order in
+`.github/quality-dashboard.json` when all report ID and asset pairs and all
+other settings stay the same. Adding or removing that file, changing hosts,
+changing the reports to publish or reformatting the file alone requires `full`.
+
+The whole pull request determines the result. Documentation alone stays
+`docs`. At least one eligible change, alone or with documentation, selects
+`reduced`. Any other path forces `full`, including either side of a rename.
+A policy or workflow change always requires `full`.
+
+Keep `scope`, `style`, `build`, `packages` and `attest` from the example above.
+Add the two [local reusable workflows](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#jobsjob_iduses)
+and replace `required`.
+
+```yaml
+  python:
+    needs: scope
+    if: needs.scope.outputs.scope == 'reduced' || needs.scope.outputs.scope == 'full'
+    uses: $/.github/workflows/python-checks.yml
+
+  conformance:
+    needs: scope
+    if: needs.scope.outputs.scope == 'reduced' || needs.scope.outputs.scope == 'full'
+    uses: $/.github/workflows/conformance.yml
+
+  required:
+    needs: [scope, style, build, packages, python]
+    if: always()
+    uses: doka-labs/workflows/.github/workflows/required-gate.yml@<commit-sha> # v<version>
+    with:
+      results: ${{ toJSON(needs) }}
+      scope: ${{ needs.scope.outputs.scope }}
+      skippable: '["style", "build", "packages", "python"]'
+      reduced-skippable: '["style", "build", "packages"]'
+```
+
+| Scope | Allowed skips among the gate's direct dependencies |
+|---|---|
+| `docs` | Jobs in `skippable` |
+| `reduced` | Jobs in `reduced-skippable` only, a subset of `skippable` |
+| `full` | None |
+
+Both lists default to `[]`. Every listed job must appear in `required.needs`.
+A failed or cancelled dependency always fails the gate. GitHub includes
+[only direct dependencies in `needs`](https://docs.github.com/en/actions/reference/workflows-and-actions/contexts#needs-context),
+so the gate cannot check a job omitted from both the lists and its dependencies.
+
+Here Python must pass for both `reduced` and `full`. Conformance runs in
+parallel as an advisory check. A change to an external tester can fail that
+job without blocking the gate or PR attestation. Keep it out of both skip
+lists and `required.needs`. The release candidate requires its own successful
+report run before qualification.

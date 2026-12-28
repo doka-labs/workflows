@@ -20,6 +20,7 @@ from tools.release_lines.github import GitHubError
 WORKFLOWS_REPOSITORY = "doka-labs/workflows"
 PREDICATE_BASE = f"https://github.com/{WORKFLOWS_REPOSITORY}/blob/main/docs/predicates"
 PR_QUALIFICATION = f"{PREDICATE_BASE}/pr-qualification-v1.md"
+PR_REDUCED = f"{PREDICATE_BASE}/pr-qualification-v2.md"
 RELEASE_LINE_SNAPSHOT = f"{PREDICATE_BASE}/release-line-snapshot-v1.md"
 RELEASE_QUALIFICATION = f"{PREDICATE_BASE}/release-qualification-v1.md"
 RELEASE_ADMISSION = f"{PREDICATE_BASE}/release-admission-v1.md"
@@ -29,6 +30,7 @@ RELEASE_ADMISSION = f"{PREDICATE_BASE}/release-admission-v1.md"
 SLSA_PROVENANCE = "https://slsa.dev/provenance/v1"
 SIGNERS = {
     PR_QUALIFICATION: f"{WORKFLOWS_REPOSITORY}/.github/workflows/release-pr-attestation.yml",
+    PR_REDUCED: f"{WORKFLOWS_REPOSITORY}/.github/workflows/release-pr-attestation.yml",
     RELEASE_LINE_SNAPSHOT: f"{WORKFLOWS_REPOSITORY}/.github/workflows/release-qualification.yml",
     RELEASE_QUALIFICATION: f"{WORKFLOWS_REPOSITORY}/.github/workflows/release-qualification.yml",
     SLSA_PROVENANCE: f"{WORKFLOWS_REPOSITORY}/.github/workflows/release-candidate.yml",

@@ -1,8 +1,8 @@
 name: Change Scope
 
-# Classifies a pull request as documentation only (scope docs) or full
-# (scope full) by the caller's .github/change-scope.json. Every other event is
-# full. Callers skip their heavy jobs with
+# Classifies a pull request as docs, reduced or full by the caller's
+# .github/change-scope.json. Every other event is full.
+# Callers skip their heavy jobs with
 # `if: needs.<job>.outputs.scope == 'full'` and judge the result with
 # required-gate.yml.
 
@@ -17,7 +17,7 @@ on:
         default: ubuntu-26.04
     outputs:
       scope:
-        description: docs or full.
+        description: docs, reduced (opt-in) or full.
         value: ${{ jobs.scope.outputs.scope }}
 
 permissions:

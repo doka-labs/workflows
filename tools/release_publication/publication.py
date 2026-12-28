@@ -1277,9 +1277,8 @@ def pre_tag(api, root: Path, version: str, *, fetcher=nuget.fetch, verify=attest
     def pr_qualification() -> str:
         # WHY: The release qualification accepts the commit only with the pull request qualification of its tree
         # (MySql's pre-tag check reads the same evidence); the same function decides here.
-        tree = qualification.git_tree(root, state["commit"])
-        gates = qualification.protected_gates(root, state["repository"], tree, state["source_ref"], state["policy"],
-                                              verify=verify)
+        gates = qualification.protected_gates(root, state["repository"], state["commit"], state["source_ref"],
+                                              state["policy"], api=api, verify=verify)
         return ", ".join(sorted({gate["name"] for gate in gates}))
 
     def signing_format() -> str:

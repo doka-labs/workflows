@@ -16,6 +16,13 @@ key in `.github/allowed_signers` of the current head of `main` and in
 `gpg.ssh.allowedSignersFile` for `git tag -v`). A check whose input failed
 says what it waits for.
 
+The product checkout needs the [first-parent history](pull-requests.md#how-a-release-finds-the-qualifying-pull-requests)
+through the signed base of the full qualification. A [shallow clone](https://git-scm.com/docs/shallow)
+works if it contains that history. If the boundary hides a required base,
+[deepen the clone](https://git-scm.com/docs/git-fetch#Documentation/git-fetch.txt---deepenltdepthgt)
+or use `git fetch --unshallow` from a complete upstream and repeat the check.
+The release workflow already checks out the full history.
+
 The release itself is one `release-candidate.yml` per product repository,
 started by `workflow_dispatch` on a release line with the version. It calls
 these workflows, with the repository's own build, test and package jobs
@@ -33,7 +40,8 @@ between them:
    one artifact with every `.nupkg` and its `.snupkg`; the candidate generates
    the SBOMs itself.
 3. `release-qualification.yml`: the line and version fit the release policy,
-   the commit's tree carries a pull request qualification, the candidate's
+   the commit's tree carries a [verified PR qualification](pull-requests.md#how-a-release-finds-the-qualifying-pull-requests)
+   through any documentation and reduced changes back to a full run, the candidate's
    own gate jobs succeeded and the TRX results of every test project are
    complete: every test project has results, no test failed, a skip has a
    reason and its project is named in the policy, and no result file occurs
@@ -295,7 +303,7 @@ in the same site:
 }
 ```
 
-The four fields above are required. [Repository reports](#repository-reports) are optional.
+The four fields above are required. [Repository reports](#repository-reports) and their link hosts are optional.
 `includePrereleases` adds pre-releases to the
 history; `publishSourceText` publishes the text of the measured source files
 of each release, read from that release's commit, and belongs only in a
@@ -568,3 +576,46 @@ Both reset when the report reloads. Links such as `<a href="#section">`
 and fragment-only `history.replaceState` calls stay in the report frame.
 External dependencies, fetch, forms and popups are blocked. Only publish
 trusted documents. Isolation does not sanitize their contents.
+
+Links to other sites do nothing by default. To let readers follow them,
+list the hosts next to `reports`:
+
+```json
+{
+  "schemaVersion": 1,
+  "enabled": true,
+  "includePrereleases": true,
+  "publishSourceText": false,
+  "reports": [
+    {"id": "scim-compliance", "title": "SCIM 2.0 Compliance", "asset": "scim-compliance.html"}
+  ],
+  "reportLinkHosts": ["github.com", "www.rfc-editor.org"]
+}
+```
+
+Update workflow pins before adding this field. Earlier readers reject it.
+The list applies to all reports on the site. List up to 32 distinct lowercase
+ASCII host names with at least two labels, without scheme, port, path or
+wildcard. Each entry matches exactly one host. For example, `github.com`
+does not include `gist.github.com`. An absent or empty list permits no hosts.
+
+On a left or middle click the page around the report requests a new tab
+for an HTTPS link to a listed host, with or without `target="_blank"`.
+Links such as `//github.com/` inherit the page's scheme. Credentials,
+nonstandard ports and HTTP destinations are refused. The browser can
+still block the new tab. The report keeps its sandbox and stays in place.
+
+Older Firefox versions can block even a click on a listed link because
+the surrounding page opens the tab after receiving a message from the
+report. [Firefox 134 changed how popup blocking uses transient user activation](https://github.com/mozilla/release-notes/blob/master/releases/firefox-134.0-release.json).
+With popup blocking enabled, the [Playwright 1.49 Firefox 132 build](https://github.com/microsoft/playwright/blob/v1.49.0/packages/playwright-core/browsers.json)
+was reported to block these requests. Firefox 162.0.2 opened the tabs
+in a separate test. Browser settings still apply. The report itself has
+no permission to open popups.
+
+The page checks the frame that sent the request and its own
+[transient user activation](https://html.spec.whatwg.org/multipage/interaction.html#activation-notification).
+This is a window-wide check. During activation a report script can request
+any HTTPS path on a listed host. The list covers the initial destination
+only. A site can redirect the reader elsewhere. List only hosts that may
+receive data from the report.

@@ -13,6 +13,41 @@ entries stay under Unreleased.
 
 ## [Unreleased]
 
+## [0.15.0] - 2026-12-28
+
+### Added
+
+- Pull requests can opt into `reduced` checks for an isolated set of Python
+  files and changes to report titles or order. Declare `reduced` in
+  `.github/change-scope.json` and pass `reduced-skippable` to
+  `required-gate.yml`. Update the caller and workflow pins together.
+  The policy change itself runs the full checks.
+- `release-pr-attestation.yml` signs reduced changes with
+  `pr-qualification-v2`. Full and documentation changes keep v1.
+  Release qualification and the local tag check verify each intermediate
+  tree and its protected gates back to a full run. Mixed chains add
+  `qualificationSteps` to the release predicate's protected gates.
+- Schema 1 of `.github/quality-dashboard.json` accepts the optional
+  `reportLinkHosts`: up to 32 exact host names that links in
+  **Quality > Reports** may open in a new tab. The reports need no changes
+  and their sandbox gets no additional permission. Without the field, links
+  to other sites stay blocked. Earlier readers reject the field, so update
+  the workflow pins first.
+
+### Fixed
+
+- Change scope now recognizes computed file names in MSBuild task
+  parameters and escaped quotes and separators in `Exec` commands.
+  Changes to these build inputs require full checks.
+- Release and local tag checks follow signed bases along the candidate's
+  first-parent history. An unmerged revert can no longer send the search
+  back to the same change. Local checkouts need history through the base
+  of the full qualification.
+- Change-scope policies reject duplicate JSON keys and symbolic links
+  rather than silently accepting a different set of paths.
+- In Chrome, a click on a link to a blocked site no longer replaces the
+  report with an error page.
+
 ## [0.14.1] - 2026-12-25
 
 ### Fixed
