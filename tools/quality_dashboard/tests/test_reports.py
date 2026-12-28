@@ -6,7 +6,7 @@ from tools.quality_dashboard import __main__ as command
 from tools.quality_dashboard import catalog, config, fixture, projection, site
 from tools.quality_dashboard.tests.test_catalog import REPOSITORY, CatalogTestCase
 from tools.quality_dashboard.tests.test_config import settings
-from tools.quality_dashboard.tests.test_site import StageTestCase
+from tools.quality_dashboard.tests.test_site import ReleaseApi, StageTestCase
 from tools.release_lines import attestation
 from tools.release_lines.tests.test_evidence_binding import TESTS, VERSION
 
@@ -161,6 +161,7 @@ class ReportPageTests(StageTestCase):
         first = (root / "reports/first/index.html").read_text()
         self.assertIn('sandbox="allow-scripts"', first)
         self.assertNotIn("allow-same-origin", first)
+        self.assertNotIn("const hosts", first)
         self.assertIn("default-src 'none'", first)
         self.assertIn("&lt;script&gt;document.title", first)
         self.assertNotIn(DOCUMENT.decode(), first)
@@ -168,6 +169,24 @@ class ReportPageTests(StageTestCase):
         self.assertIn("Only second", (root / "reports/second/index.html").read_text())
         self.assertIn("Release v1.1.0", first)
         self.assertIn("c" * 40, first)
+
+    def test_default_branch_link_hosts_reach_the_page_but_never_the_sandbox(self):
+        # Arrange
+        api = ReleaseApi([], {**self.settings, "reportLinkHosts": ["github.com", "a.example"]})
+        self.supply(-1, FIRST, DOCUMENT)
+
+        # Act
+        self.settings = command.repository_settings(api, REPOSITORY)
+        result = self.write()
+
+        # Assert
+        self.assertEqual([f"repos/{REPOSITORY}/contents/{config.CONFIG_PATH}"], api.routes)
+        page = (self.stage / "quality/reports/first/index.html").read_text()
+        self.assertIn('</iframe>\n<script>\nconst hosts = ["github.com", "a.example"];\n', page)
+        self.assertEqual(1, page.count('sandbox="'))
+        self.assertIn('sandbox="allow-scripts"', page)
+        self.assertIn("frame-src 'self'", page)
+        self.assertEqual(hashlib.sha256(page.encode()).hexdigest(), result["reports"][0]["sha256"])
 
     def test_documentation_tag_alone_selects_the_report(self):
         for index in (1, 2, 3):

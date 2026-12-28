@@ -132,6 +132,8 @@ def main(argv: list[str] | None = None) -> int:
                                                          args.root.resolve())
             subject = attestation.tree_subject(args.output, tree)
             attestation.write_predicate(args.output / "predicate.json", predicate)
+            kind = attestation.PR_REDUCED if predicate["schemaVersion"] == 2 else attestation.PR_QUALIFICATION
+            _write_output(environment.get("GITHUB_OUTPUT"), "predicate-type", kind)
             _write_output(environment.get("GITHUB_OUTPUT"), "subject", str(subject))
             _write_output(environment.get("GITHUB_OUTPUT"), "predicate", str(args.output / "predicate.json"))
             print(f"Pull request qualification prepared for tree {tree}.")

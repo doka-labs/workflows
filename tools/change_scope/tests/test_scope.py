@@ -1078,6 +1078,35 @@ class EmbeddedPathTests(unittest.TestCase):
                 # Assert
                 self.assertEqual("full", result["scope"])
 
+    def test_computed_task_paths_protect_documents_and_packed_images(self):
+        for path in ("docs/guide.md", "assets/icon.png"):
+            with self.subTest(path=path):
+                # Arrange
+                directory, filename = path.split("/")
+                body = (f"<PropertyGroup><InputName>{filename}</InputName></PropertyGroup>"
+                        f'<GetFileHash Files="../../{directory}/$(InputName)" />')
+                self.prepare_change(body, path)
+
+                # Act
+                result = self.repository.classify()
+
+                # Assert
+                self.assertEqual("full", result["scope"])
+
+    def test_exec_decodes_a_literal_percent_once(self):
+        # Arrange
+        self.prepare_change('<Exec Command="cat %22../../docs/a%2520b.md%22" />', "docs/a%20b.md")
+        changed = self.repository.commit()
+        self.repository.write("docs/a b.md", "different file")
+        sibling = self.repository.commit()
+
+        # Act
+        literal = scope.classify(self.repository.root, self.repository.base, changed)
+        space = scope.classify(self.repository.root, changed, sibling)
+
+        # Assert
+        self.assertEqual(("full", "docs"), (literal["scope"], space["scope"]))
+
     def test_unquoted_file_argument_and_equals_in_a_file_name(self):
         cases = (("<PropertyGroup><Text>$([System.IO.File]::ReadAllText(../../docs/guide.md))</Text>"
                   "</PropertyGroup>", "docs/guide.md"),
@@ -1407,6 +1436,35 @@ class GlobRegexTests(unittest.TestCase):
 
 
 class JudgeTests(unittest.TestCase):
+    def test_scopes_allow_only_their_own_skips(self):
+        # Arrange
+        expected = {"docs": {"python", "mysql"}, "reduced": {"mysql"}, "full": set()}
+
+        for change, allowed in expected.items():
+            for job in ("python", "mysql", "architecture"):
+                for result in ("success", "skipped", "failure", "cancelled", "unknown", None):
+                    with self.subTest(change=change, job=job, result=result):
+                        # Arrange
+                        results = {name: {"result": "success"} for name in ("python", "mysql", "architecture")}
+                        results[job]["result"] = result
+
+                        # Act
+                        problems = scope.judge(results, change, ["python", "mysql"], ["mysql"])
+
+                        # Assert
+                        passed = result == "success" or (result == "skipped" and job in allowed)
+                        self.assertEqual([] if passed else [f"{job} ended with {result}."], problems)
+
+    def test_reduced_may_not_exempt_a_job_required_for_docs_even_if_it_passed(self):
+        # Arrange
+        results = {"architecture": {"result": "success"}}
+
+        # Act
+        problems = scope.judge(results, "full", [], ["architecture"])
+
+        # Assert
+        self.assertEqual(["Reduced skips must be skippable for docs too: architecture."], problems)
+
     def test_documentation_change_may_skip_listed_jobs(self):
         # Arrange
         results = {"scope": {"result": "success"}, "tests": {"result": "skipped"}}
@@ -1459,14 +1517,54 @@ class JudgeTests(unittest.TestCase):
 
 
 class GateCommandTests(unittest.TestCase):
-    def run_gate(self, results, scope_name, skippable):
+    def run_gate(self, results, scope_name, skippable, reduced=None):
         from unittest import mock
 
         from tools.change_scope import __main__ as cli
 
         environment = {"GATE_RESULTS": json.dumps(results), "GATE_SKIPPABLE": json.dumps(skippable)}
+        if reduced is not None:
+            environment["GATE_REDUCED_SKIPPABLE"] = reduced
+
         with mock.patch.dict(os.environ, environment, clear=True):
             return cli.main(["gate", "--scope", scope_name])
+
+    def test_reduced_skips_require_explicit_permission(self):
+        # Arrange
+        import contextlib
+        import io
+
+        results = {"scope": {"result": "success"}, "python": {"result": "success"}, "mysql": {"result": "skipped"}}
+        skippable = ["python", "mysql"]
+        errors = io.StringIO()
+
+        # Act
+        with contextlib.redirect_stderr(errors):
+            absent = self.run_gate(results, "reduced", skippable)
+            allowed = self.run_gate(results, "reduced", skippable, '["mysql"]')
+            forbidden = self.run_gate(results, "full", skippable, '["mysql"]')
+
+        # Assert
+        self.assertEqual((1, 0, 1), (absent, allowed, forbidden))
+        self.assertEqual("::error::mysql ended with skipped.\n" * 2, errors.getvalue())
+
+    def test_invalid_reduced_list_fails_even_when_no_job_skipped(self):
+        import contextlib
+        import io
+
+        for value in ("[", "null", "{}", '"mysql"', "[false]", "[[]]", '[""]'):
+            with self.subTest(value=value):
+                # Arrange
+                results = {"mysql": {"result": "success"}}
+                errors = io.StringIO()
+
+                # Act
+                with contextlib.redirect_stderr(errors):
+                    code = self.run_gate(results, "docs", ["mysql"], value)
+
+                # Assert
+                self.assertEqual(1, code)
+                self.assertIn("GATE_REDUCED_SKIPPABLE", errors.getvalue())
 
     def test_documentation_change_with_skipped_tests_passes(self):
         # Arrange

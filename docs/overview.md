@@ -191,21 +191,25 @@ flowchart LR
   pr --> assign["pr-assign<br/>author as assignee,<br/>not for bots or forks"]
   pr --> check["release-policy-check<br/>PR base is a line of the policy on main,<br/>checkout's policy valid, toolchain fits the base line,<br/>dependabot.yml equals rendered"]
   pr --> review["dependency-review"]
-  pr --> adr["decision-records<br/>docs/decisions against the Doka profile,<br/>for docs and full scope"]
-  pr --> arch["architecture-document<br/>docs/architecture.md against the restored code,<br/>for docs and full scope"]
+  pr --> adr["decision-records<br/>docs/decisions against the Doka profile,<br/>for every scope"]
+  pr --> arch["architecture-document<br/>docs/architecture.md against the restored code,<br/>for every scope"]
   scope -- full --> heavy["code-style, product build and tests,<br/>package-check, coverage-gate"]
   scope -- docs --> docs["the repository's documentation checks"]
-  heavy --> req["required-gate<br/>every needed job succeeded, or skipped<br/>for docs and listed in skippable"]
+  scope -- reduced --> area["checks of declared Python files<br/>or dashboard report titles and order"]
+  scope -- full --> area
+  heavy --> req["required-gate<br/>every dependency passed or its skip is listed<br/>in skippable for docs or reduced-skippable for reduced"]
+  area --> req
   docs --> req
   scope --> req
   adr --> req
   arch --> req
   req --> prat["release-pr-attestation<br/>checkout is the tested merge commit,<br/>gate jobs succeeded, scope and base tree recomputed"]
-  prat --> att[("pr-qualification-v1<br/>subject: git-tree-&lt;tree&gt;.txt,<br/>scope docs or full")]
+  prat --> att[("pr-qualification-v1 for docs or full<br/>pr-qualification-v2 for reduced<br/>subject: git-tree-&lt;tree&gt;.txt")]
 ```
 
-The attestation is what a later release of a commit with the same tree relies
-on; it does not expire like an artifact. A required check whose workflow a path
+The release checks the attested tree and its signed base against the
+[first-parent history](workflows/pull-requests.md#how-a-release-finds-the-qualifying-pull-requests).
+The attestation does not expire like an artifact. A required check whose workflow a path
 filter skips stays pending, so the CI workflow always starts and only its jobs
 are skipped.
 
@@ -346,7 +350,7 @@ flowchart TB
   accDescr: Gates, test results and package validation are checked and the snapshot and qualification are attested.
   q1["checkout tree equals the run's commit tree"] --> q2["freeze the line from the policy on main<br/>(snapshot, qualificationOnly for prepared lines)"]
   q2 --> q3{"protected-check gates?"}
-  q3 -- yes --> q4["verify pr-qualification-v1 for this tree, line and workflow;<br/>scope docs: walk back through baseTree to a full one,<br/>recompute every step with git diff (at most 50);<br/>every protected gate succeeded in the full one"]
+  q3 -- yes --> q4["verify PR v1 or v2 for this tree, line and workflow<br/>check the nearest signed first-parent base and its tree<br/>recompute docs and reduced steps back to full<br/>at most 50 trees, protected gates passed at each step"]
   q3 -- no --> q5
   q4 --> q5{"candidate-produced gates?"}
   q5 -- yes --> q6["those jobs of this run succeeded"]
@@ -505,7 +509,7 @@ generates the immutable release attestation when the release is published.
 flowchart LR
   accTitle: Attestations
   accDescr: Which workflow signs each attestation and which step verifies it.
-  prat["release-pr-attestation"] -- signs --> a1[("pr-qualification-v1<br/>subject: tree")]
+  prat["release-pr-attestation"] -- signs --> a1[("pr-qualification-v1 or v2<br/>subject: tree")]
   qual["release-qualification"] -- signs --> a2[("release-line-snapshot-v1<br/>subject: tree")]
   qual -- signs --> a3[("release-qualification-v1<br/>subject: tree")]
   cand["release-candidate"] -- signs --> a4[("SLSA provenance<br/>subjects: packages, candidate.json")]

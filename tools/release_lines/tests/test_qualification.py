@@ -12,6 +12,7 @@ from tools.release_lines.github import GitHubError
 
 NAMESPACE = "http://microsoft.com/schemas/VisualStudio/TeamTest/2010"
 TREE = "c" * 40
+HISTORY = {"a" * 40: (0, TREE), "b" * 40: (1, "d" * 40)}
 CI = ".github/workflows/ci.yml"
 OTHER = ".github/workflows/other.yml"
 PROJECTS = {"Doka.Example.Tests": "tests/Doka.Example.Tests/Doka.Example.Tests.csproj",
@@ -586,24 +587,33 @@ class GateJobTests(unittest.TestCase):
         self.assertIn("'repository-qualification'", str(raised.exception))
 
 
+class LegacyAttestations:
+    """Model the GitHub listing of a repository that has only v1 qualifications."""
+
+    def request(self, route):
+        return {"attestations": [{}] if route.endswith("pr-qualification-v1.md") else []}
+
+
 class PrQualificationTests(unittest.TestCase):
     def verify(self, predicates):
         def fake(subject, repository, predicate_type):
             self.assertEqual(attestation.PR_QUALIFICATION, predicate_type)
-            return [{"predicate": predicate, "runId": run, "attempt": attempt}
+            return [{"predicate": {"schemaVersion": 1, "scope": "full", "baseSha": "b" * 40,
+                                   "baseTree": "d" * 40, **predicate}, "runId": run, "attempt": attempt}
                     for predicate, run, attempt in predicates]
 
         return fake
 
-    def test_newest_matching_attestation_is_selected(self):
+    def test_latest_attempt_of_the_matching_run_is_selected(self):
         # Arrange
         base = {"tree": TREE, "repository": "doka-labs/Example", "baseRef": "refs/heads/main", "workflow": CI}
-        fake = self.verify([(base, 10, 1), (base, 12, 1), (base, 12, 2), ({**base, "baseRef": "refs/heads/x"}, 99, 1),
+        fake = self.verify([(base, 12, 2), (base, 12, 1), ({**base, "baseRef": "refs/heads/x"}, 99, 1),
                             ({**base, "workflow": OTHER}, 98, 1)])
 
         # Act
-        selected = qualification.verify_pr_qualification(Path("s"), "doka-labs/Example", TREE, "refs/heads/main", CI,
-                                                         verify=fake)
+        selected = qualification.verify_pr_qualification(Path(__file__), "doka-labs/Example", "a" * 40,
+                                                         "refs/heads/main", CI, history=HISTORY, names=[],
+                                                         api=LegacyAttestations(), verify=fake)
 
         # Assert
         self.assertEqual((12, 2), (selected["runId"], selected["attempt"]))
@@ -615,8 +625,8 @@ class PrQualificationTests(unittest.TestCase):
 
         # Act
         with self.assertRaises(qualification.QualificationError) as raised:
-            qualification.verify_pr_qualification(Path("s"), "doka-labs/Example", TREE, "refs/heads/main", CI,
-                                                  verify=fake)
+            qualification.verify_pr_qualification(Path(__file__), "doka-labs/Example", "a" * 40, "refs/heads/main", CI,
+                                                  history=HISTORY, names=[], api=LegacyAttestations(), verify=fake)
 
         # Assert
         self.assertIn("No pull request into refs/heads/main", str(raised.exception))
@@ -628,8 +638,8 @@ class PrQualificationTests(unittest.TestCase):
 
         # Act
         with self.assertRaises(qualification.QualificationError) as raised:
-            qualification.verify_pr_qualification(Path("s"), "doka-labs/Example", TREE, "refs/heads/main", CI,
-                                                  verify=fake)
+            qualification.verify_pr_qualification(Path(__file__), "doka-labs/Example", "a" * 40, "refs/heads/main", CI,
+                                                  history=HISTORY, names=[], api=LegacyAttestations(), verify=fake)
 
         # Assert
         self.assertIn(f"with {CI}", str(raised.exception))
@@ -711,7 +721,8 @@ class GateBindingTests(unittest.TestCase):
 
         def verify(subject, repository, predicate_type):
             return [{"predicate": {"tree": TREE, "repository": "doka-labs/Example", "baseRef": "refs/heads/main",
-                                   "workflow": workflow, "scope": "full",
+                                   "workflow": workflow, "scope": "full", "schemaVersion": 1,
+                                   "baseSha": "b" * 40, "baseTree": "d" * 40,
                                    "gates": [{"name": name, "conclusion": "success"}
                                                                    for name in names]},
                      "runId": index + 1, "attempt": 1} for index, (workflow, names) in enumerate(attested)]
@@ -719,6 +730,7 @@ class GateBindingTests(unittest.TestCase):
         authority = {"policy": policy, "commit": "b" * 40}
         with tempfile.TemporaryDirectory() as directory, \
                 mock.patch.object(qualification, "git_tree", return_value=TREE), \
+                mock.patch.object(qualification, "first_parent_history", return_value=HISTORY), \
                 mock.patch.object(coordinator, "observe_authority", return_value=authority), \
                 mock.patch.object(qualification.policies, "freeze_line", return_value={}), \
                 mock.patch.object(qualification, "run_jobs", return_value=[
@@ -726,7 +738,8 @@ class GateBindingTests(unittest.TestCase):
                 mock.patch.object(qualification, "check_tests", return_value=[]), \
                 mock.patch.object(qualification, "test_projects", return_value={}), \
                 mock.patch.object(qualification, "require_package_validation", return_value=[]):
-            return qualification.qualify(None, environment, Path(directory), version="1.2.3", qualification_only=False,
+            return qualification.qualify(LegacyAttestations(), environment, Path(directory), version="1.2.3",
+                                         qualification_only=False,
                                          trx_dir=Path(directory), output=Path(directory), package_dir=Path(directory),
                                          verify=verify)
 
@@ -780,15 +793,22 @@ class DocumentationChainTests(unittest.TestCase):
     def chain(self, predicates, classified):
         from unittest import mock
 
+        runs = {self.TREES["t1"]: 1, self.TREES["t2"]: 2, self.TREES["t3"]: 3}
+        history = {str(run) * 40: (3 - run, tree) for tree, run in runs.items()}
+        history["0" * 40] = (3, "d" * 40)
+
         def verify(subject, repository, predicate_type):
             tree = subject.read_text(encoding="ascii").strip()
+            base = str(runs[tree] - 1) * 40
             return [{"predicate": {"tree": tree, "repository": "doka-labs/Example", "baseRef": "refs/heads/main",
-                                   "workflow": CI, **predicates[tree]}, "runId": 1, "attempt": 1}]
+                                   "baseSha": base, "baseTree": history[base][1],
+                                   "workflow": CI, "schemaVersion": 1, **predicates[tree]},
+                     "runId": runs[tree], "attempt": 1}]
 
         with mock.patch.object(qualification.change_scope, "classify",
                                side_effect=lambda root, base, head: classified[(base, head)]):
-            return qualification.documentation_chain(Path("."), "doka-labs/Example", self.TREES["t3"],
-                                                     "refs/heads/main", CI, verify=verify)
+            return qualification.qualification_chain(Path("."), "doka-labs/Example", "3" * 40, "refs/heads/main",
+                                                     CI, [], history=history, api=LegacyAttestations(), verify=verify)
 
     def test_documentation_steps_lead_to_the_full_qualification(self):
         # Arrange
@@ -801,7 +821,8 @@ class DocumentationChainTests(unittest.TestCase):
         pr, chain = self.chain(predicates, {(t2, t3): docs, (t1, t2): docs})
 
         # Assert
-        self.assertEqual((t1, [t3, t2]), (pr["predicate"]["tree"], chain))
+        self.assertEqual(t1, pr["predicate"]["tree"])
+        self.assertEqual([{"tree": t3, "scope": "docs"}, {"tree": t2, "scope": "docs"}], chain)
 
     def test_recomputed_code_change_fails(self):
         # Arrange
@@ -814,7 +835,7 @@ class DocumentationChainTests(unittest.TestCase):
             self.chain(predicates, {(t2, t3): code})
 
         # Assert
-        self.assertIn("not documentation only: src/Code.cs", str(raised.exception))
+        self.assertIn("attested as docs but classified as full: src/Code.cs", str(raised.exception))
 
     def test_qualification_without_scope_fails(self):
         # Arrange
@@ -932,7 +953,7 @@ class PullRequestCommandAuthorityTests(unittest.TestCase):
         # Act
         with patch.dict(cli.os.environ, environment, clear=True), \
                 patch.object(cli, "GitHub", return_value=self.api), \
-                patch.object(cli.qualification, "pr_predicate", return_value=(TREE, {})) as predicate, \
+                patch.object(cli.qualification, "pr_predicate", return_value=(TREE, {"schemaVersion": 1})) as predicate, \
                 patch.object(cli.attestation, "tree_subject", return_value=root / "subject"):
             code = main(["pr-qualification", "--root", str(root), "--output", str(root)])
 
@@ -953,7 +974,7 @@ class PullRequestCommandAuthorityTests(unittest.TestCase):
         # Act
         with patch.dict(cli.os.environ, environment, clear=True), \
                 patch.object(cli, "GitHub", return_value=api), \
-                patch.object(cli.qualification, "pr_predicate", return_value=(TREE, {})) as predicate, \
+                patch.object(cli.qualification, "pr_predicate", return_value=(TREE, {"schemaVersion": 1})) as predicate, \
                 patch.object(cli.attestation, "tree_subject", return_value=root / "subject"):
             code = main(["pr-qualification", "--root", str(root), "--output", str(root)])
 
@@ -975,7 +996,7 @@ class PullRequestCommandAuthorityTests(unittest.TestCase):
         # Act
         with patch.dict(cli.os.environ, environment, clear=True), \
                 patch.object(cli, "GitHub", return_value=api), \
-                patch.object(cli.qualification, "pr_predicate", return_value=(TREE, {})) as predicate, \
+                patch.object(cli.qualification, "pr_predicate", return_value=(TREE, {"schemaVersion": 1})) as predicate, \
                 contextlib.redirect_stdout(io.StringIO()) as output, \
                 contextlib.redirect_stderr(io.StringIO()) as errors:
             code = main(["pr-qualification", "--root", str(root), "--output", str(root)])

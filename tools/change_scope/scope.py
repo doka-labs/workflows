@@ -1,25 +1,27 @@
-"""Classify a change as documentation only or full, and judge an aggregate gate by that scope.
+"""Classify a change as docs, reduced or full, and judge an aggregate gate by that scope.
 
-A product repository lists its documentation in `.github/change-scope.json`. Every changed path must match one
-of those patterns and pass the build input checks. Replacing an image used only for packaging is allowed.
-Anything else, and every event that is not a pull request, is a full change.
+A product repository declares documentation and optionally an isolated Python area.
+Build inputs always take precedence. Only pull requests can skip product checks.
 """
 
 from __future__ import annotations
 
 import fnmatch
 import json
-import os
 import posixpath
 import re
 import shlex
 import subprocess
-import xml.etree.ElementTree as ElementTree
 from pathlib import Path, PurePosixPath
-from urllib.parse import unquote
+from xml.etree import ElementTree
+
+from tools.coverage import coverage
+from tools.quality_dashboard import config as dashboard
 
 POLICY_PATH = Path(".github/change-scope.json")
 POLICY_FIELDS = {"schemaVersion", "documentation"}
+REDUCED_PATTERN = re.compile(r"(?:[a-zA-Z0-9_][a-zA-Z0-9_.-]*/)+(?:\*|[a-zA-Z0-9_][a-zA-Z0-9_.-]*)\.py")
+REGULAR_MODES = {b"100644", b"100755"}
 SHA = re.compile(r"[0-9a-f]{40}\Z")
 # WHY: These paths decide what is built, tested, packed or run, so a change to them is never documentation only,
 # whatever the policy lists; .github/** also holds the policy itself, so a pull request cannot reclassify itself.
@@ -38,6 +40,7 @@ REFERENCE_ITEMS = {"PackageReference", "PackageVersion", "GlobalPackageReference
                    "ProjectReference", "FrameworkReference", "Using", "InternalsVisibleTo", "AssemblyAttribute",
                    "Folder"}
 PROPERTY = re.compile(r"[$@%]\([^)]*\)")
+SIMPLE_PROPERTY = re.compile(r"\$\(([\w.-]+)\)")
 # @(Item->'expression') with an optional separator; the expression names the files the item list stands for.
 TRANSFORM = re.compile(r"@\([^()'>]+->\s*'([^']*)'(?:\s*,\s*'[^']*')?\s*\)")
 # A quoted first argument can contain commas. An unquoted one can contain $(Property) before the path.
@@ -48,7 +51,8 @@ FILE_ARGUMENT = re.compile(r"(?:\[System\.IO\.File\]::\w+|\bExists)\s*\(\s*"
 GLUED = "\0"
 # WHY: A bound against reading large data files; text that opens a file by name is far smaller.
 MAX_SCANNED_BYTES = 5 * 1024 * 1024
-SCOPES = ("docs", "full")
+MAX_TASK_VALUES = 64
+SCOPES = ("docs", "reduced", "full")
 JSON_PATTERN = "**/*.json"
 INDEX_NAME = "index.json"
 INDEX_FIELDS = {"schema_version", "decisions"}
@@ -61,31 +65,57 @@ class ScopeError(RuntimeError):
     """The policy, the repository or the gate results cannot prove a scope."""
 
 
-def load_policy(root: Path) -> list[str]:
-    """Read and validate the documentation patterns of the repository; without a policy nothing is documentation."""
+def _unescape(value: str) -> str:
+    """Decode each MSBuild %xx escape once, including a literal percent in %25."""
+    # WHY: MSBuild converts each hex pair to one character. URL decoding would group adjacent
+    # bytes as UTF-8. A second pass would turn a literal %3B from %253B into a separator.
+    # https://github.com/dotnet/msbuild/blob/a7b6af355f101427db71fe56264a6663444654b2/src/Framework/EscapingUtilities.cs#L165-L203
+    # https://github.com/dotnet/msbuild/blob/a7b6af355f101427db71fe56264a6663444654b2/src/Framework.UnitTests/EscapingUtilities_Tests.cs#L24
+    return re.sub(r"%([0-9a-fA-F]{2})", lambda match: chr(int(match[1], 16)), value)
+
+
+def load_policy(root: Path) -> tuple[list[str], list[str]]:
+    """Return documentation and reduced patterns. Without a declaration both lists are empty."""
     path = root / POLICY_PATH
+
+    # WHY: The .github exclusion protects the policy itself only if an edit to some other path cannot
+    # change it through a link. https://docs.python.org/3/library/pathlib.html#pathlib.Path.is_symlink
+    if path.is_symlink() or path.parent.is_symlink():
+        raise ScopeError(f"{POLICY_PATH} cannot be a symbolic link or below one.")
+
     if not path.is_file():
-        return []
+        return [], []
 
+    # WHY: Duplicate keys could silently replace a reviewed path list. Use the same strict JSON reader
+    # as the dashboard and coverage policies.
+    # https://docs.python.org/3/library/json.html#repeated-names-within-an-object
     try:
-        policy = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError) as error:
-        raise ScopeError(f"Cannot read {POLICY_PATH}.") from error
+        policy = coverage.decode(path.read_bytes(), str(POLICY_PATH))
+    except (OSError, coverage.CoverageError) as error:
+        raise ScopeError(f"Cannot read {POLICY_PATH}: {error}") from error
 
-    # WHY: Only integer 1 selects this policy. JSON true and 1.0 compare equal to 1 in Python.
-    # https://docs.python.org/3/library/json.html#json.JSONDecoder
-    # https://docs.python.org/3/library/stdtypes.html#numeric-types-int-float-complex
-    if (not isinstance(policy, dict) or set(policy) != POLICY_FIELDS
-            or type(policy["schemaVersion"]) is not int or policy["schemaVersion"] != 1):
-        raise ScopeError(f"{POLICY_PATH} must use schemaVersion 1 with exactly: documentation.")
+    if (not isinstance(policy, dict) or set(policy) - {"reduced"} != POLICY_FIELDS
+            or not coverage.schema_version_one(policy["schemaVersion"])):
+        raise ScopeError(f"{POLICY_PATH} must use schemaVersion 1 with documentation and optionally reduced.")
 
     patterns = policy["documentation"]
-    if (not isinstance(patterns, list) or not patterns or len(set(patterns)) != len(patterns)
+    if (not isinstance(patterns, list) or not patterns
             or any(not isinstance(item, str) or not item or item.startswith("/") or ".." in item.split("/")
-                   for item in patterns)):
+                   for item in patterns) or len(set(patterns)) != len(patterns)):
         raise ScopeError(f"{POLICY_PATH} documentation must be distinct relative path patterns.")
 
-    return patterns
+    # WHY: Only one literal directory at a time may opt in. A wildcard at the root or a recursive glob
+    # would silently cover scripts of future projects. See docs/workflows/pull-requests.md.
+    if "reduced" not in policy:
+        return patterns, []
+
+    reduced = policy["reduced"]
+    if (not isinstance(reduced, list) or not reduced
+            or any(not isinstance(item, str) or not REDUCED_PATTERN.fullmatch(item) for item in reduced)
+            or len(set(reduced)) != len(reduced)):
+        raise ScopeError(f"{POLICY_PATH} reduced needs distinct Python names or *.py below literal directories.")
+
+    return patterns, reduced
 
 
 def tracked_files(root: Path) -> list[str]:
@@ -130,7 +160,8 @@ def build_inputs(root: Path, files: list[str] | None = None, patterns: list[str]
         for group in document.iter():
             if group.tag.split("}")[-1] == "PropertyGroup":
                 for prop in group:
-                    definitions.setdefault(prop.tag.split("}")[-1].lower(), set()).add((prop.text or "").strip())
+                    name = prop.tag.split("}")[-1].lower()
+                    definitions.setdefault(name, set()).add((prop.text or "").strip())
 
     for project, document in documents:
         roots.update(_root_definitions(root, project, document))
@@ -149,28 +180,44 @@ def build_inputs(root: Path, files: list[str] | None = None, patterns: list[str]
             if is_item and element.tag.split("}")[-1] not in REFERENCE_ITEMS:
                 for attribute in ("Include", "Update"):
                     for value in (element.attrib.get(attribute) or "").split(";"):
-                        _add_input(inputs, root, project.parent, value.strip())
+                        _add_input(inputs, root, project.parent, _unescape(value.strip()))
 
             # WHY: Properties and task parameters name files too (CodeAnalysisRuleSet, ReadLinesFromFile File=...);
             # a literal can name a repository file or directory that the change itself removes.
             # https://learn.microsoft.com/visualstudio/msbuild/copy-task
-            values = [*(element.attrib.values()), *([element.text] if len(element) == 0 and element.text else [])]
-            if parent is not None and _is_root_definition(parent, element, root, project, consumed):
-                values = [*element.attrib.values()]
+            values = list(element.attrib.items())
+            root_definition = parent is not None and _is_root_definition(parent, element, root, project, consumed)
+            if len(element) == 0 and element.text and not root_definition:
+                values.append(("", element.text))
 
-            command = element.get("Command") if element.tag.split("}")[-1] == "Exec" else None
-            for text in values:
-                _embedded_inputs(inputs, root, project.parent, text, command=text == command)
+            # WHY: Tasks are children of Target. Treating every property as a task parameter
+            # turns PackageReleaseNotes URLs ending in v$(Version) and item exclusions into inputs.
+            # https://learn.microsoft.com/visualstudio/msbuild/target-element-msbuild#child-elements
+            task = parent is not None and parent.tag.split("}")[-1] == "Target"
+            if task:
+                for attribute, text in element.attrib.items():
+                    if attribute != "Condition" and "$(" in text:
+                        values.extend((attribute, value) for value in _task_values(inputs, text, definitions))
 
+            for attribute, text in values:
+                command = element.tag.split("}")[-1] == "Exec" and attribute == "Command"
+                _embedded_inputs(inputs, root, project.parent, text, command=command)
+
+                # WHY: A literal semicolon separates items. An escaped one belongs to the path.
+                # https://learn.microsoft.com/visualstudio/msbuild/how-to-escape-special-characters-in-msbuild
                 for value in text.split(";"):
-                    value = value.strip()
+                    value = _unescape(value.strip())
                     _add_candidate(inputs, root, project.parent, value)
 
-                    # WHY: GetFileHash can receive a computed path directly or through another property.
-                    # Resolve image paths at their declaration so omitting a pack item cannot hide this reader.
-                    # https://learn.microsoft.com/visualstudio/msbuild/getfilehash-task
+                    # WHY: A task can read ../../eng/report/$(Script).py directly or via a property.
+                    # Feed path expressions through the same file-name expansion as item includes.
+                    # Commands and function arguments have their own boundaries in _embedded_inputs.
+                    # https://learn.microsoft.com/visualstudio/msbuild/readlinesfromfile-task
                     # https://learn.microsoft.com/visualstudio/msbuild/msbuild-properties
-                    if image_content and PurePosixPath(value).suffix.lower() in IMAGE_SUFFIXES:
+                    suffix = PurePosixPath(value).suffix.lower()
+                    computed = (task and attribute != "Condition" and not command and "$(" in value
+                                and ("/" in value or "\\" in value or bool(suffix)))
+                    if computed or (image_content and suffix in IMAGE_SUFFIXES):
                         _add_input(inputs, root, project.parent, value)
 
     _resolve_project_relative(inputs, root, changes or [])
@@ -187,29 +234,72 @@ def build_inputs(root: Path, files: list[str] | None = None, patterns: list[str]
     return inputs
 
 
+def _task_values(inputs: dict, text: str, definitions: dict[str, set[str]]) -> set[str]:
+    """Follow simple property references in task parameters, preserving escaped text."""
+    # WHY: A property can supply part of a path, another property or the quotes around an Exec
+    # argument. MSBuild expands properties before unescaping. Keep all declared alternatives because
+    # the classifier cannot evaluate the conditions that selected them.
+    # https://github.com/dotnet/msbuild/blob/a7b6af355f101427db71fe56264a6663444654b2/src/Build/Evaluation/Expander.cs#L234-L239
+    # https://learn.microsoft.com/visualstudio/msbuild/msbuild-properties
+    pending = [text]
+    seen = {text}
+    remaining = MAX_SCANNED_BYTES
+    while pending:
+        value = pending.pop()
+        for match in SIMPLE_PROPERTY.finditer(value):
+            choices = definitions.get(match[1].lower())
+            if not choices:
+                continue
+
+            for choice in choices:
+                # WHY: Recursive definitions and combinations of conditional values can grow
+                # without bound. Keep the existing scan budget and require all checks on overflow.
+                size = len(value) + value.count(match[0]) * (len(choice) - len(match[0]))
+                if len(seen) >= MAX_TASK_VALUES or size > remaining:
+                    inputs["names"].add("*")
+                    return set()
+
+                expanded = value.replace(match[0], choice)
+                if expanded not in seen:
+                    remaining -= size
+                    pending.append(expanded)
+                    seen.add(expanded)
+
+            break
+
+    return seen - {text}
+
+
 def _embedded_inputs(inputs: dict, root: Path, directory: Path, text: str, *, command: bool) -> None:
     """Resolve paths within commands, function calls and transforms before splitting MSBuild item lists."""
-    # WHY: Exec hands a command line to a shell. Keep quoted arguments together, including spaces, and
+    # WHY: Exec receives the unescaped command before the shell sees it. Decode %22 and %2F before
+    # tokenization and path detection. Keep quoted arguments together, including spaces, and
     # separate redirections and pipes. An unmatched quote leaves the input unknown, so require a full run.
+    # https://github.com/dotnet/msbuild/blob/a7b6af355f101427db71fe56264a6663444654b2/src/Build/Evaluation/Expander.cs#L234-L239
     # https://learn.microsoft.com/visualstudio/msbuild/exec-task
     # https://docs.python.org/3/library/shlex.html#improved-compatibility-with-shells
     paths = []
     if command:
-        lexer = shlex.shlex(text, posix=True, punctuation_chars=";<>|&")
-        lexer.whitespace_split = True
-        lexer.commenters = ""
-        try:
-            paths.extend(re.sub(r"^[-\w.]+=", "", word) for word in lexer)
-        except ValueError:
-            inputs["names"].add("*")
-            return
+        # WHY: Exec can also run under cmd.exe. POSIX tokenization consumes an unquoted
+        # backslash, so check the Windows path spelling before losing its separators.
+        # https://learn.microsoft.com/visualstudio/msbuild/exec-task#remarks
+        decoded = _unescape(text)
+        for line in {decoded, decoded.replace("\\", "/")}:
+            lexer = shlex.shlex(line, posix=True, punctuation_chars=";<>|&")
+            lexer.whitespace_split = True
+            lexer.commenters = ""
+            try:
+                paths.extend(re.sub(r"^[-\w.]+=", "", word) for word in lexer)
+            except ValueError:
+                inputs["names"].add("*")
+                return
 
     # WHY: File.ReadAllText and Exists consume the first argument. Treating every quoted argument as a path
     # would protect the entire repository when GetPathOfFileAbove starts its search at the root.
     # https://learn.microsoft.com/visualstudio/msbuild/property-functions#static-property-functions
     # https://learn.microsoft.com/visualstudio/msbuild/property-functions#msbuild-getpathoffileabove
     # https://learn.microsoft.com/visualstudio/msbuild/msbuild-conditions
-    paths.extend((match[2] or match[3]).strip() for match in FILE_ARGUMENT.finditer(text))
+    paths.extend(_unescape((match[2] or match[3]).strip()) for match in FILE_ARGUMENT.finditer(text))
 
     # WHY: Copy accepts transformed item lists directly. Preserve the directory and literal suffix instead
     # of matching every document of that extension. A bare output name such as Graph's
@@ -217,7 +307,7 @@ def _embedded_inputs(inputs: dict, root: Path, directory: Path, text: str, *, co
     # https://learn.microsoft.com/visualstudio/msbuild/copy-task
     # https://learn.microsoft.com/visualstudio/msbuild/msbuild-transforms
     for match in TRANSFORM.finditer(text):
-        paths.append(re.sub(r"%\([^)]+\)", "*", match[1]))
+        paths.append(_unescape(re.sub(r"%\([^)]+\)", "*", match[1])))
 
     for path in paths:
         if "/" in path or "\\" in path:
@@ -247,7 +337,7 @@ def _uses_none_items(documents: list) -> bool:
 
 def _root_value(root: Path, project: Path, text: str | None) -> bool:
     """Return whether a property value is the repository root, relative to the file that sets it."""
-    value = unquote((text or "").strip().replace("\\", "/"))
+    value = _unescape((text or "").strip()).replace("\\", "/")
     value = value.removeprefix("$(MSBuildThisFileDirectory)").removeprefix("$(MSBuildProjectDirectory)").lstrip("/")
     return (bool(value) and not PROPERTY.search(value) and set(value) <= {".", "/"}
             and _within(project.parent.resolve().relative_to(root.resolve()).as_posix(), value) == ".")
@@ -319,7 +409,7 @@ def _embedded_path(value: str, match: re.Match) -> str:
 
 def _add_root_path(inputs: dict, text: str) -> bool:
     """Record a path below the repository root; False when it is empty, the root itself or not known."""
-    path = unquote(text.strip().replace("\\", "/")).lstrip("/")
+    path = _unescape(text.strip()).replace("\\", "/").lstrip("/")
     if not path or PROPERTY.search(path) or "$(" in path:
         return False
 
@@ -418,6 +508,9 @@ def _expand_name_templates(inputs: dict, root: Path, files: list[str], definitio
     """Turn file names built from properties into the names the repository can give them."""
     texts = None
     for path in sorted(inputs.pop("nameTemplates")):
+        if "*" in inputs["names"]:
+            return
+
         template = PurePosixPath(path).name
 
         # An item list (@(Compile)) or metadata (%(Filename)) in a file name names files MSBuild derives from other
@@ -469,7 +562,7 @@ def _expand_name_templates(inputs: dict, root: Path, files: list[str], definitio
                 names = set()
                 break
 
-            names = {name.replace(f"$({prop})", value) for name in names for value in values}
+            names = {name.replace(f"$({prop})", _unescape(value)) for name in names for value in values}
 
         inputs["names"].update(name for name in names if name)
 
@@ -624,7 +717,7 @@ def _within(directory: str, value: str) -> str | None:
 
 def _add_candidate(inputs: dict, root: Path, directory: Path, value: str) -> None:
     """Record a literal property value that may name a file, relative to its file or to any project."""
-    value = unquote(value.replace("\\", "/"))
+    value = value.replace("\\", "/")
     if value.startswith("$(MSBuildProjectDirectory)") and not value.startswith("$(MSBuildProjectDirectory)/"):
         rest = value.removeprefix("$(MSBuildProjectDirectory)")
         if rest and not PROPERTY.search(rest) and not any(character in rest for character in "*?<>|\"\n"):
@@ -643,7 +736,7 @@ def _add_candidate(inputs: dict, root: Path, directory: Path, value: str) -> Non
 
 def _add_input(inputs: dict, root: Path, directory: Path, value: str) -> None:
     """Record one item path, resolved from its own file and from every project."""
-    value = unquote(value.replace("\\", "/"))
+    value = value.replace("\\", "/")
     this_file = value.startswith("$(MSBuildThisFileDirectory)")
     project_file = value.startswith("$(MSBuildProjectDirectory)")
     # WHY: MSBuildThisFileDirectory includes the final separator, so "$(MSBuildThisFileDirectory)/../x" is still
@@ -761,19 +854,21 @@ def decision_indexes(root: Path, files: list[str], patterns: list[str]) -> set[s
     return result
 
 
-def is_documentation(path: str, patterns: list[str], inputs: dict) -> bool:
-    """Return whether a declared document is outside the inputs protected for this change."""
-    pure = PurePosixPath(path)
-    if _protected(pure, path in inputs.get("decisionIndexes", ())):
-        return False
-
+def _build_input(path: str, inputs: dict) -> bool:
+    """Keep the same build and link exclusions for documentation and reduced runs."""
     # WHY: A tracked symbolic link can point anywhere, inside or outside the checkout, so a changed link is never
     # documentation, whatever its target.
     name_match, glob_match = inputs.get("nameMatch"), inputs.get("globMatch")
-    read = (path in inputs["paths"] or (name_match is not None and name_match.fullmatch(pure.name))
-            or (glob_match is not None and glob_match.fullmatch(path)))
-    if (read or path in inputs["linkPaths"]
-            or any(directory == "." or path.startswith(f"{directory}/") for directory in inputs["directories"])):
+    return (path in inputs["paths"] or path in inputs["linkPaths"]
+            or (name_match is not None and name_match.fullmatch(PurePosixPath(path).name) is not None)
+            or (glob_match is not None and glob_match.fullmatch(path) is not None)
+            or any(directory == "." or path.startswith(f"{directory}/") for directory in inputs["directories"]))
+
+
+def is_documentation(path: str, patterns: list[str], inputs: dict) -> bool:
+    """Return whether a declared document is outside the inputs protected for this change."""
+    pure = PurePosixPath(path)
+    if _protected(pure, path in inputs.get("decisionIndexes", ())) or _build_input(path, inputs):
         return False
 
     # WHY: full_match treats "**" as any number of directories, so "docs/**" covers nested files.
@@ -781,8 +876,8 @@ def is_documentation(path: str, patterns: list[str], inputs: dict) -> bool:
     return any(pure.full_match(pattern) for pattern in patterns)
 
 
-def changed_paths_and_links(root: Path, base: str, head: str) -> tuple[list[str], set[str], set[str]]:
-    """Return changed paths, those that were a symbolic link on either side and those with only new content."""
+def _changed_modes(root: Path, base: str, head: str) -> dict[str, tuple[bytes, bytes]]:
+    """Map both sides of each change to their Git modes, including the absent side of an addition or deletion."""
     if SHA.fullmatch(base) is None or SHA.fullmatch(head) is None:
         raise ScopeError("Base and head must be full object names.")
 
@@ -794,32 +889,87 @@ def changed_paths_and_links(root: Path, base: str, head: str) -> tuple[list[str]
     if completed.returncode:
         raise ScopeError(f"Cannot compare {base} with {head}.")
 
-    paths, links, modified = [], set(), set()
+    modes = {}
     fields = completed.stdout.split(b"\0")[:-1]
     for header, raw_path in zip(fields[::2], fields[1::2], strict=True):
         path = raw_path.decode("utf-8")
-        paths.append(path)
-        old_mode, new_mode, _, _, status = header[1:].split(b" ")
-        if status == b"M" and old_mode == new_mode:
-            modified.add(path)
+        old_mode, new_mode, *_ = header[1:].split(b" ")
+        modes[path] = old_mode, new_mode
 
-        if b"120000" in (old_mode, new_mode):
-            links.add(path)
+    return modes
 
-    return sorted(paths), links, modified
+
+def _dashboard_at(root: Path, revision: str) -> dict:
+    # WHY: Release qualification replays several trees from one checkout. Reading its current file for
+    # either endpoint could hide a changed asset in an earlier step. Both commits and trees support rev:path.
+    # https://git-scm.com/docs/gitrevisions
+    result = subprocess.run(["git", "-C", str(root), "cat-file", "blob", f"{revision}:{dashboard.CONFIG_PATH}"],
+                            capture_output=True, timeout=120, check=False)
+    if result.returncode:
+        raise ScopeError(f"Cannot read {dashboard.CONFIG_PATH} at {revision}.")
+
+    return dashboard.parse(result.stdout)
+
+
+def _presentation_change(root: Path, base: str, head: str, modes: tuple[bytes, bytes]) -> bool:
+    old, new = modes
+    if new not in REGULAR_MODES:
+        return False
+
+    try:
+        after = _dashboard_at(root, head)
+    except dashboard.ConfigError as error:
+        raise ScopeError(str(error)) from error
+
+    if old != new:
+        return False
+
+    try:
+        before = _dashboard_at(root, base)
+    except dashboard.ConfigError:
+        # An invalid base still needs a way to repair its settings in a full run.
+        return False
+
+    if before == after:
+        return False
+
+    # WHY: The site selects each report by its ID and asset together. Keep those bindings and every other
+    # setting, including link hosts, intact. Only the displayed titles and order may change.
+    # docs/workflows/releases.md#repository-reports
+    for settings in (before, after):
+        if "reports" in settings:
+            settings["reports"] = {item["id"]: item["asset"] for item in settings["reports"]}
+
+    return before == after
+
+
+def _regular_change(old: bytes, new: bytes) -> bool:
+    # WHY: A new or removed regular script is in scope. A chmod, symlink or submodule changes
+    # how Git checks out the path and must never qualify just because its name ends in .py.
+    # https://git-scm.com/docs/git-diff#_raw_output_format
+    if old == b"000000":
+        return new in REGULAR_MODES
+
+    return old in REGULAR_MODES and new in (old, b"000000")
 
 
 def classify(root: Path, base: str, head: str) -> dict:
     """Return the scope of the change from base to head, judged by the policy and the tracked files at root."""
-    patterns = load_policy(root)
-    paths, links, modified = changed_paths_and_links(root, base, head)
+    patterns, reduced = load_policy(root)
+    modes = _changed_modes(root, base, head)
+    paths = sorted(modes)
+    links = {path for path, pair in modes.items() if b"120000" in pair}
+    presentation = (bool(reduced) and dashboard.CONFIG_PATH in modes
+                    and _presentation_change(root, base, head, modes[dashboard.CONFIG_PATH]))
 
     files = tracked_files(root)
 
     # WHY: An added, renamed or removed icon can break pack even if the same diff replaces another icon.
     # Keep both groups separate so only existing images can omit plain packaging references.
-    images = {path for path in modified if PurePosixPath(path).suffix.lower() in IMAGE_SUFFIXES}
+    images = {path for path, (old, new) in modes.items()
+              if old == new and new in REGULAR_MODES and PurePosixPath(path).suffix.lower() in IMAGE_SUFFIXES}
     others = []
+    can_reduce = bool(reduced)
 
     # WHY: The policy is the repository's declaration that nothing reads these paths. It is overruled only by what
     # the tracked files state: a protected file type, a project directory or a build input for this change.
@@ -836,16 +986,32 @@ def classify(root: Path, base: str, head: str) -> dict:
         if not image_content:
             inputs["decisionIndexes"] = decision_indexes(root, files, patterns)
 
-        others.extend(path for path in group if not is_documentation(path, patterns, inputs))
+        for path in group:
+            if is_documentation(path, patterns, inputs):
+                continue
+
+            others.append(path)
+            if not can_reduce:
+                continue
+
+            if _build_input(path, inputs):
+                can_reduce = False
+            elif path == dashboard.CONFIG_PATH:
+                can_reduce = presentation
+            else:
+                can_reduce = (_regular_change(*modes[path])
+                              and any(PurePosixPath(path).full_match(pattern) for pattern in reduced))
 
     others.sort()
     scope = "docs" if patterns and paths and not others else "full"
+    if others and can_reduce:
+        scope = "reduced"
 
     return {"scope": scope, "paths": len(paths), "nonDocumentation": others[:20]}
 
 
-def judge(results: dict, scope: str, skippable: list[str]) -> list[str]:
-    """Return the problems of an aggregate gate: every job succeeded or was skipped for a documentation change."""
+def judge(results: dict, scope: str, skippable: list[str], reduced_skippable: list[str] | None = None) -> list[str]:
+    """Require successful jobs except for the skips the caller explicitly allows for this scope."""
     problems = []
     if scope not in SCOPES:
         problems.append(f"Unknown scope {scope!r}.")
@@ -857,12 +1023,21 @@ def judge(results: dict, scope: str, skippable: list[str]) -> list[str]:
     if unknown:
         problems.append(f"Skippable jobs are not needed by the gate: {', '.join(unknown)}.")
 
+    # WHY: A reduced change can also contain documentation, so every check required for docs still applies.
+    # Validate both lists even on full runs, before a configuration error can affect the next pull request.
+    # docs/workflows/pull-requests.md#reduced-checks
+    reduced = set(reduced_skippable or [])
+    extra = sorted(reduced - set(skippable))
+    if extra:
+        problems.append(f"Reduced skips must be skippable for docs too: {', '.join(extra)}.")
+
+    allowed = {"docs": set(skippable), "reduced": reduced}.get(scope, set())
     for name, entry in sorted(results.items()):
         result = entry.get("result") if isinstance(entry, dict) else None
         if result == "success":
             continue
 
-        if result == "skipped" and scope == "docs" and name in skippable:
+        if result == "skipped" and name in allowed:
             continue
 
         problems.append(f"{name} ended with {result}.")

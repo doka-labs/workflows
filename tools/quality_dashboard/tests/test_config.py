@@ -70,6 +70,46 @@ class ConfigTests(unittest.TestCase):
         # Assert
         self.assertEqual("quality-dashboard.json enabled must be true or false.", message)
 
+    def test_exact_link_hosts_are_accepted(self):
+        for hosts in ([], ["github.com", "www.rfc-editor.org", "xn--bcher-kva.example"],
+                      [f"h{index}.example" for index in range(32)], [".".join(["a" * 63] * 3 + ["b" * 61])]):
+            with self.subTest(hosts=hosts):
+                # Arrange
+                value = {**settings(), "reportLinkHosts": hosts}
+
+                # Act
+                parsed = config.parse(json.dumps(value))
+
+                # Assert
+                self.assertEqual(hosts, parsed["reportLinkHosts"])
+
+    def test_link_hosts_other_than_exact_names_fail(self):
+        for hosts in ("github.com", None, {"github.com": True}, [1], [""], ["*"], ["*.github.com"],
+                      ["https://github.com"], ["github.com/"], ["github.com:443"], ["user@github.com"],
+                      ["GitHub.com"], ["github.com."], [".github.com"], ["github..com"], ["-a.com"], ["a-.com"],
+                      ["localhost"], ["127.0.0.1"], ["example.0x7f"], ["b\u00fccher.example"], ["github.com\n"],
+                      ["</script>.com"], ["a" * 64 + ".com"], [".".join(["a" * 63] * 3 + ["b" * 62])],
+                      ["github.com", "github.com"], [f"h{index}.example" for index in range(33)]):
+            with self.subTest(hosts=hosts):
+                # Arrange
+                value = {**settings(), "reportLinkHosts": hosts}
+
+                # Act
+                message = self.failure(value)
+
+                # Assert
+                self.assertIn("reportLinkHosts must list", message)
+
+    def test_link_hosts_without_a_dashboard_fail(self):
+        # Arrange
+        value = {**settings(enabled=False, prereleases=False), "reportLinkHosts": ["github.com"]}
+
+        # Act
+        message = self.failure(value)
+
+        # Assert
+        self.assertIn("not enabled", message)
+
     def test_source_text_without_a_dashboard_fails(self):
         # Arrange
         value = settings(enabled=False, prereleases=False, source=True)

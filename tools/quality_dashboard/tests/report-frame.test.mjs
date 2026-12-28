@@ -7,9 +7,15 @@ const script = readFileSync(new URL("../report-frame.js", import.meta.url), "utf
 
 function frame() {
   const listeners = {};
+  const messages = [];
   const window = {
     addEventListener(type, handler) {
-      listeners[type] = handler;
+      (listeners[type] ??= []).push(handler);
+    },
+    parent: {
+      postMessage(data) {
+        messages.push(data.externalLink);
+      },
     },
   };
 
@@ -30,9 +36,29 @@ function frame() {
 
   const location = { href: "about:srcdoc" };
 
-  runInNewContext(script, { window, history, location, URL });
+  const document = { baseURI: "https://example.org/project/quality/reports/first/" };
 
-  return { window, history, location, click: listeners.click };
+  runInNewContext(script, { window, history, location, document, URL });
+
+  const dispatch = (type, event) => listeners[type].forEach((handler) => handler(event));
+
+  return { window, history, location, messages, dispatch, click: (event) => dispatch("click", event) };
+}
+
+function linkEvent(href, options = {}) {
+  const link = { getAttribute: () => href };
+
+  return {
+    button: 0,
+    defaultPrevented: false,
+    target: {
+      closest: (selector) => selector === "a[href]" || href.startsWith("#") ? link : null,
+    },
+    preventDefault() {
+      this.defaultPrevented = true;
+    },
+    ...options,
+  };
 }
 
 test("theme preferences survive filtering but never reach another report", () => {
@@ -103,4 +129,56 @@ test("a report can cancel its own fragment navigation", () => {
 
   // Assert
   assert.equal(location.href, "about:srcdoc");
+});
+
+test("left and middle clicks hand an external link to the embedding page", () => {
+  for (const [type, button] of [["click", 0], ["auxclick", 1]]) {
+    // Arrange
+    const { dispatch, messages } = frame();
+    const event = linkEvent("https://github.com/scim2/test-suite", { button });
+
+    // Act
+    dispatch(type, event);
+
+    // Assert
+    assert.deepEqual(messages, ["https://github.com/scim2/test-suite"]);
+    assert.equal(event.defaultPrevented, true);
+  }
+});
+
+test("a scheme-relative link cannot replace the report before the page checks its host", () => {
+  // Arrange
+  const { click, messages } = frame();
+  const event = linkEvent("//other.example/path?q=1#title");
+
+  // Act
+  click(event);
+
+  // Assert
+  assert.equal(event.defaultPrevented, true);
+  assert.deepEqual(messages, ["https://other.example/path?q=1#title"]);
+});
+
+test("other links, other buttons and canceled clicks keep their behavior", () => {
+  const cases = [
+    ["click", linkEvent("#section")],
+    ["click", linkEvent("details.html")],
+    ["click", linkEvent("/details.html")],
+    ["click", linkEvent("mailto:team@example.com")],
+    ["click", linkEvent("javascript:void 0")],
+    ["click", linkEvent("https://github.com/", { defaultPrevented: true })],
+    ["click", linkEvent("https://github.com/", { target: { closest: () => null } })],
+    ["auxclick", linkEvent("https://github.com/", { button: 2 })],
+  ];
+
+  for (const [type, event] of cases) {
+    // Arrange
+    const { dispatch, messages } = frame();
+
+    // Act
+    dispatch(type, event);
+
+    // Assert
+    assert.deepEqual(messages, []);
+  }
 });

@@ -172,7 +172,8 @@ def write(output: Path, repository: str, entries: list[dict], settings: dict, *,
     catalog = {"schemaVersion": 1, "kind": "doka.dashboard.catalog", "repository": repository,
                "documentationTag": documentation_tag, "sourceText": settings["publishSourceText"],
                "releases": [release_entry(entry) for entry in shown]}
-    pages = report_pages.write(output.parent / "reports", shown, settings.get("reports", []), documentation_tag)
+    pages = report_pages.write(output.parent / "reports", shown, settings.get("reports", []), documentation_tag,
+                               settings.get("reportLinkHosts", []))
     if pages:
         catalog["reports"] = pages
 

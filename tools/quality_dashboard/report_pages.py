@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import html
+import json
 from pathlib import Path
 
 # WHY: A sandboxed document has an opaque origin. Some self-contained reports
@@ -11,13 +12,16 @@ from pathlib import Path
 # a page-local preference map, never access to the site's persistent storage.
 # https://html.spec.whatwg.org/multipage/webstorage.html#dom-localstorage
 FRAME_SCRIPT = Path(__file__).with_name("report-frame.js").read_text(encoding="ascii")
+LINK_SCRIPT = Path(__file__).with_name("report-links.js").read_text(encoding="ascii")
 
 
-def wrapper(title: str, tag: str, commit: str, content: bytes) -> bytes:
+def wrapper(title: str, tag: str, commit: str, content: bytes, hosts: list[str]) -> bytes:
     """Put the document only inside an opaque-origin frame, even on direct visits."""
     # WHY: srcdoc needs attribute escaping as well as a sandbox. Serving the
     # input as a sibling resource would bypass the sandbox on a direct visit.
     # Never combine allow-scripts with allow-same-origin for producer content.
+    # Never add allow-popups either: it would open any address, not only the
+    # hosts of reportLinkHosts that report-links.js checks.
     # https://html.spec.whatwg.org/multipage/iframe-embed-object.html#attr-iframe-sandbox
     # https://html.spec.whatwg.org/multipage/iframe-embed-object.html#attr-iframe-srcdoc
     # WHY: srcdoc inherits the wrapper policy. Block network resources and
@@ -30,6 +34,9 @@ def wrapper(title: str, tag: str, commit: str, content: bytes) -> bytes:
     document = (f'<!doctype html><meta http-equiv="Content-Security-Policy" content="{policy}">'
                 + f"<script>{FRAME_SCRIPT}</script>" + content.decode("utf-8-sig"))
     label = html.escape(title)
+
+    # WHY: config.py admits only host names, so the list cannot end the script.
+    links = f"<script>\nconst hosts = {json.dumps(hosts)};\n{LINK_SCRIPT}</script>\n" if hosts else ""
 
     return f"""<!doctype html>
 <html lang="en">
@@ -56,12 +63,13 @@ def wrapper(title: str, tag: str, commit: str, content: bytes) -> bytes:
 </header>
 <iframe title="{label}" sandbox="allow-scripts" referrerpolicy="no-referrer"
         srcdoc="{html.escape(document)}"></iframe>
-</body>
+{links}</body>
 </html>
 """.encode()
 
 
-def write(directory: Path, entries: list[dict], selected: list[dict], tag: str) -> list[dict]:
+def write(directory: Path, entries: list[dict], selected: list[dict], tag: str,
+          hosts: list[str]) -> list[dict]:
     """Select by both ID and asset, never by title, history order or nearest release."""
     owner = next((entry["evidence"] for entry in entries if entry["tag"] == tag), None)
     if not owner or not selected:
@@ -76,7 +84,7 @@ def write(directory: Path, entries: list[dict], selected: list[dict], tag: str) 
             continue
 
         content = owner["reports"][item["asset"]]
-        page = wrapper(item["title"], tag, manifest["commit"], content)
+        page = wrapper(item["title"], tag, manifest["commit"], content, hosts)
         path = directory / item["id"] / "index.html"
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes(page)

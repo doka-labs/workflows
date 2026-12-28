@@ -2559,6 +2559,8 @@ class PreTagTests(unittest.TestCase):
         for key, value in (("user.name", "Probe"), ("user.email", "probe@example.invalid"),
                            ("commit.gpgsign", "false"), ("remote.origin.url", f"https://github.com/{REPOSITORY}")):
             self.git("config", key, value)
+        self.git("commit", "--allow-empty", "-q", "-m", "base")
+        self.base = self.git("rev-parse", "HEAD")
         (self.root / ".github").mkdir()
         (self.root / publication.ALLOWED_SIGNERS).write_text(
             f'probe@example.invalid namespaces="git" {self.keys["listed"]}\n', encoding="ascii")
@@ -2588,16 +2590,28 @@ class PreTagTests(unittest.TestCase):
 
         class Api:
             def request(self, route, *arguments, **keywords):
+                if "/attestations/" in route:
+                    found = qualified and route.endswith("pr-qualification-v1.md")
+                    return {"attestations": [{}] if found else []}
+
                 assert route == f"repos/{REPOSITORY}/immutable-releases", route
                 return {"enabled": immutable}
 
-        def gates(root, repository, tree, source_ref, policy, verify=None):
-            if not qualified:
-                raise publication.qualification.QualificationError(f"No pull request into {source_ref} qualified "
-                                                                   f"tree {tree} with .github/workflows/ci.yml.")
-            return [{"name": "required / Required"}]
+        # WHY: Only the remote listing and signature are simulated. Exercise the same history
+        # lookup as release qualification against the commit about to be tagged.
+        # docs/predicates/pr-qualification-v1.md
+        gate = {"name": "required / Required", "kind": "protected-check", "workflow": ".github/workflows/ci.yml"}
+        policy = {"release": {"packages": ["Doka.Core"]}, "qualification": {"gates": [gate]}}
 
-        policy = {"release": {"packages": ["Doka.Core"]}}
+        def verify(subject, repository, kind):
+            tree = self.git("rev-parse", "HEAD^{tree}")
+            self.assertEqual(tree, subject.read_text(encoding="ascii").strip())
+            predicate = {"schemaVersion": 1, "scope": "full", "repository": repository, "tree": tree,
+                         "workflow": gate["workflow"], "baseRef": "refs/heads/main", "baseSha": self.base,
+                         "baseTree": self.git("rev-parse", self.base + "^{tree}"),
+                         "gates": [{"name": gate["name"], "conclusion": "success"}]}
+            return [{"predicate": predicate, "runId": 17, "attempt": 1}]
+
         with unittest.mock.patch.multiple(
                 publication, observe_authority=lambda api, repository: {"policy": policy, "commit": "m" * 40},
                 current_signers=lambda api, repository, commit: main_signers if commit == "m" * 40 else "",
@@ -2605,10 +2619,9 @@ class PreTagTests(unittest.TestCase):
                 tag_exists=lambda api, repository, tag: tag_taken,
                 tags_on_commit=lambda root, commit: []), \
                 unittest.mock.patch.object(publication.policies, "select_line"), \
-                unittest.mock.patch.object(publication.qualification, "protected_gates", gates), \
                 unittest.mock.patch.object(publication.nuget, "unused",
                                            return_value={"Doka.Core": "listed" if taken else "absent"}):
-            return publication.pre_tag(Api(), self.root, "1.2.3")
+            return publication.pre_tag(Api(), self.root, "1.2.3", verify=verify)
 
     @staticmethod
     def failed(result):
@@ -2653,6 +2666,17 @@ class PreTagTests(unittest.TestCase):
         # Assert
         self.assertEqual({"Signing key allowed"}, set(self.failed(result)))
         self.assertIn("not listed in .github/allowed_signers of main", self.failed(result)["Signing key allowed"])
+
+    def test_tag_check_rejects_an_attestation_based_on_the_candidate_itself(self):
+        # Arrange
+        self.base = self.commit
+
+        # Act
+        failed = self.failed(self.run_check())
+
+        # Assert
+        self.assertEqual({"Pull request qualification"}, set(failed))
+        self.assertIn("No pull request", failed["Pull request qualification"])
 
     def test_literal_signing_key_is_read(self):
         # Arrange
