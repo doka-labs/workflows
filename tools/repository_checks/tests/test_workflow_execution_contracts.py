@@ -3,7 +3,6 @@ import tempfile
 import unittest
 from pathlib import Path
 
-
 ROOT = Path(__file__).resolve().parents[3]
 WORKFLOWS = ROOT / ".github" / "workflows"
 STEP_BLOCK = re.compile(r"^(?P<indent> {2}| {4})steps:[ \t]*\n"
@@ -21,6 +20,55 @@ def command_step(parts, command):
 
 
 class WorkflowExecutionContractTests(unittest.TestCase):
+    def test_only_the_first_coverage_download_can_fail_without_stopping_the_gate(self):
+        # Arrange
+        path = WORKFLOWS / "coverage-gate.yml"
+
+        # WHY: After continue-on-error, conclusion is success even when outcome is failure.
+        # The retry must see the original outcome. The default success() check must then
+        # stop the gate if the second download fails.
+        # https://docs.github.com/en/actions/reference/workflows-and-actions/contexts#steps-context
+        # https://docs.github.com/en/actions/reference/workflows-and-actions/expressions#status-check-functions
+
+        # Act
+        parts = steps(path)
+        first, retry = [part for part in parts if "uses: actions/download-artifact@" in part]
+        gate = command_step(parts, "python3 -E -s -m tools.coverage")
+
+        # Assert
+        self.assertLess(parts.index(retry), parts.index(gate))
+        self.assertIn("        id: download", first.splitlines())
+        self.assertIn("        continue-on-error: true", first.splitlines())
+        self.assertNotIn("\n        if:", first)
+        self.assertIn("        if: steps.download.outcome == 'failure'", retry.splitlines())
+        self.assertNotIn("\n        continue-on-error:", retry)
+        self.assertNotIn("\n        continue-on-error:", gate)
+        self.assertNotIn("\n        if:", gate)
+
+    def test_coverage_gate_reads_only_the_successful_download(self):
+        # Arrange
+        path = WORKFLOWS / "coverage-gate.yml"
+        # WHY: Doka.Scim job 161892736046 left 65 of 66 reports behind. Mixing both
+        # attempts could include a partial report even after a successful retry.
+        # https://github.com/actions/download-artifact/blob/9000827ccba6bdab643e8b6fd33ac0654aef8333/action.yml
+        selection = "REPORT_DIRECTORY: ${{ steps.download.outcome == 'success' && 'coverage' || 'coverage-retry' }}"
+
+        # Act
+        parts = steps(path)
+        first, retry = [part for part in parts if "uses: actions/download-artifact@" in part]
+        gate = command_step(parts, "python3 -E -s -m tools.coverage")
+
+        # Assert
+        self.assertEqual(next(line for line in first.splitlines() if "uses:" in line),
+                         next(line for line in retry.splitlines() if "uses:" in line))
+
+        for part, directory in ((first, "coverage"), (retry, "coverage-retry")):
+            self.assertIn("          pattern: ${{ inputs.reports-pattern }}", part.splitlines())
+            self.assertIn("          path: ${{ runner.temp }}/" + directory, part.splitlines())
+
+        self.assertIn("          " + selection, gate.splitlines())
+        self.assertIn('python3 -E -s -m tools.coverage --reports "$RUNNER_TEMP/$REPORT_DIRECTORY"', gate)
+
     def test_dependency_review_joins_only_nonempty_exception_lists(self):
         # Arrange
         path = WORKFLOWS / "dependency-review.yml"
