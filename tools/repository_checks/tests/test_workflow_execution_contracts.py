@@ -20,54 +20,85 @@ def command_step(parts, command):
 
 
 class WorkflowExecutionContractTests(unittest.TestCase):
-    def test_only_the_first_coverage_download_can_fail_without_stopping_the_gate(self):
+    def test_all_run_downloads_use_the_same_retry_at_the_workflow_commit(self):
         # Arrange
-        path = WORKFLOWS / "coverage-gate.yml"
+        # WHY: In a reusable workflow $/ resolves against the called repository at its SHA.
+        # A local ./ action could come from a different checkout in the caller's workspace.
+        # https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#jobsjob_idstepsuses
+        expected = {"coverage-gate.yml": ["coverage"], "package-check.yml": ["packages"],
+                    "release-qualification.yml": ["packages", "coverage-evidence"],
+                    "release-candidate.yml": ["packages", "evidence", "packages", "handoff", "packages", "handoff"]}
+
+        for workflow, targets in expected.items():
+            with self.subTest(workflow=workflow):
+                # Act
+                parts = steps(WORKFLOWS / workflow)
+                downloads = [part for part in parts if "uses: $/.github/actions/download-artifact" in part]
+
+                # Assert
+                self.assertEqual(len(targets), len(downloads))
+                for part, target in zip(downloads, targets, strict=True):
+                    self.assertIn("        uses: $/.github/actions/download-artifact", part.splitlines())
+                    self.assertIn("          path: ${{ runner.temp }}/" + target, part.splitlines())
+                    self.assertNotIn("continue-on-error:", part)
+
+                if workflow == "coverage-gate.yml":
+                    self.assertIn("pattern: ${{ inputs.reports-pattern }}", downloads[0])
+                    gate = command_step(parts, "python3 -E -s -m tools.coverage")
+                    self.assertLess(parts.index(downloads[0]), parts.index(gate))
+                    self.assertIn('tools.coverage --reports "$RUNNER_TEMP/coverage"', gate)
+                    self.assertNotIn("\n        if:", gate)
+                    self.assertNotIn("continue-on-error:", gate)
+
+    def test_only_the_first_download_can_fail_without_stopping_the_handoff(self):
+        # Arrange
+        action = ROOT / ".github" / "actions" / "download-artifact" / "action.yml"
 
         # WHY: After continue-on-error, conclusion is success even when outcome is failure.
-        # The retry must see the original outcome. The default success() check must then
-        # stop the gate if the second download fails.
+        # The default success() must stop the handoff if the retry fails.
         # https://docs.github.com/en/actions/reference/workflows-and-actions/contexts#steps-context
         # https://docs.github.com/en/actions/reference/workflows-and-actions/expressions#status-check-functions
 
         # Act
-        parts = steps(path)
+        parts = steps(action)
         first, retry = [part for part in parts if "uses: actions/download-artifact@" in part]
-        gate = command_step(parts, "python3 -E -s -m tools.coverage")
+        handoff = command_step(parts, "mv --")
 
         # Assert
-        self.assertLess(parts.index(retry), parts.index(gate))
-        self.assertIn("        id: download", first.splitlines())
-        self.assertIn("        continue-on-error: true", first.splitlines())
-        self.assertNotIn("\n        if:", first)
-        self.assertIn("        if: steps.download.outcome == 'failure'", retry.splitlines())
-        self.assertNotIn("\n        continue-on-error:", retry)
-        self.assertNotIn("\n        continue-on-error:", gate)
-        self.assertNotIn("\n        if:", gate)
+        self.assertLess(parts.index(retry), parts.index(handoff))
+        self.assertIn("      id: download", first.splitlines())
+        self.assertIn("      continue-on-error: true", first.splitlines())
+        self.assertNotIn("\n      if:", first)
+        self.assertIn("      if: steps.download.outcome == 'failure'", retry.splitlines())
+        self.assertNotIn("continue-on-error:", retry)
+        self.assertNotIn("continue-on-error:", handoff)
+        self.assertNotIn("\n      if:", handoff)
 
-    def test_coverage_gate_reads_only_the_successful_download(self):
+    def test_only_the_successful_download_supplies_the_destination(self):
         # Arrange
-        path = WORKFLOWS / "coverage-gate.yml"
-        # WHY: Doka.Scim job 161892736046 left 65 of 66 reports behind. Mixing both
-        # attempts could include a partial report even after a successful retry.
+        action = ROOT / ".github" / "actions" / "download-artifact" / "action.yml"
+        # WHY: Doka.Scim job 161892736046 left 65 of 66 reports behind. Mixing attempts
+        # could include a partial report even after a successful retry.
         # https://github.com/actions/download-artifact/blob/9000827ccba6bdab643e8b6fd33ac0654aef8333/action.yml
-        selection = "REPORT_DIRECTORY: ${{ steps.download.outcome == 'success' && 'coverage' || 'coverage-retry' }}"
+        selection = "SUFFIX: ${{ steps.download.outcome == 'success' && 'first' || 'retry' }}"
 
         # Act
-        parts = steps(path)
+        parts = steps(action)
         first, retry = [part for part in parts if "uses: actions/download-artifact@" in part]
-        gate = command_step(parts, "python3 -E -s -m tools.coverage")
+        handoff = command_step(parts, "mv --")
 
         # Assert
         self.assertEqual(next(line for line in first.splitlines() if "uses:" in line),
                          next(line for line in retry.splitlines() if "uses:" in line))
 
-        for part, directory in ((first, "coverage"), (retry, "coverage-retry")):
-            self.assertIn("          pattern: ${{ inputs.reports-pattern }}", part.splitlines())
-            self.assertIn("          path: ${{ runner.temp }}/" + directory, part.splitlines())
+        for part, suffix in ((first, "first"), (retry, "retry")):
+            self.assertIn("        name: ${{ inputs.name }}", part.splitlines())
+            self.assertIn("        pattern: ${{ inputs.pattern }}", part.splitlines())
+            self.assertIn("        path: ${{ inputs.path }}." + suffix, part.splitlines())
 
-        self.assertIn("          " + selection, gate.splitlines())
-        self.assertIn('python3 -E -s -m tools.coverage --reports "$RUNNER_TEMP/$REPORT_DIRECTORY"', gate)
+        self.assertIn("        " + selection, handoff.splitlines())
+        self.assertIn("        DESTINATION: ${{ inputs.path }}", handoff.splitlines())
+        self.assertIn('mv -- "$DESTINATION.$SUFFIX" "$DESTINATION"', handoff)
 
     def test_dependency_review_joins_only_nonempty_exception_lists(self):
         # Arrange

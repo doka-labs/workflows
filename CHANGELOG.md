@@ -15,13 +15,17 @@ entries stay under Unreleased.
 
 ### Fixed
 
-- PR attestations, release qualification and scheduled checks read workflow
-  jobs in pages of 25 to avoid timeouts on large matrices. They retry transient
-  server errors on the affected page up to twice unless GitHub sends
-  `Retry-After`. They reject incomplete listings and duplicate job IDs.
-  HTTP errors identify the status and distinguish job, branch and content reads.
-- The coverage gate retries a failed artifact download once in a separate
-  directory. Only a successful download supplies reports to the gate.
+- PR attestations, release qualification and scheduled checks read jobs in
+  pages of 25. Job and artifact listings reject missing rows and duplicate
+  IDs. Exactly 1,000 artifacts are accepted. An expired test result can no
+  longer fall back to an older run of the same name.
+- The shared GitHub client retries transient GET failures up to twice within
+  the request budget unless GitHub sends `Retry-After`. This includes single
+  ZIP and release asset reads. Writes are never replayed. HTTP errors name
+  the status and distinguish job, branch and content reads.
+- Coverage, package checks, qualification and candidate jobs retry a failed
+  artifact download once in a separate directory. Only the successful
+  download supplies files to the next step.
 
 ## [0.15.0] - 2026-12-28
 

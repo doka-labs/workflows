@@ -1,3 +1,4 @@
+import json
 import unittest
 from unittest import mock
 
@@ -14,27 +15,85 @@ def page(start, end, total=86):
         for number in range(start, end + 1)]}
 
 
+class GitHubReadTests(unittest.TestCase):
+    def test_branch_policy_and_release_reads_recover_within_their_original_budget(self):
+        for path in ("branches/main", "contents/.github/release-policy.json", "releases", "actions/runs/42/artifacts"):
+            with self.subTest(path=path):
+                # Arrange
+                responses = [mock.Mock(stdout=b"HTTP/2 502\n\nbody", returncode=1),
+                             mock.Mock(stdout=b"HTTP/2 200\n\n{}", returncode=0)]
+
+                # Act
+                with mock.patch("subprocess.run", side_effect=responses) as requests, \
+                        mock.patch("tools.release_lines.github.time.monotonic", side_effect=[0, 3, 4]), \
+                        mock.patch("tools.release_lines.github.time.sleep") as sleep:
+                    result = GitHub().request(f"repos/{REPOSITORY}/{path}")
+
+                # Assert
+                self.assertEqual({}, result)
+                self.assertEqual([60, 56], [call.kwargs["timeout"] for call in requests.call_args_list])
+                sleep.assert_called_once_with(1)
+
+    def test_an_unknown_write_outcome_never_replays_a_mutation(self):
+        # WHY: The server may have applied the write before the connection failed.
+        # https://www.rfc-editor.org/rfc/rfc9110#section-9.2.2
+        for method in ("POST", "PATCH", "DELETE"):
+            for output in (b"", b"HTTP/2 502\n\nbody"):
+                with self.subTest(method=method, output=output):
+                    # Arrange
+                    response = mock.Mock(stdout=output, returncode=1)
+
+                    # Act
+                    with mock.patch("subprocess.run", return_value=response) as request, \
+                            self.assertRaises(GitHubError):
+                        GitHub().request(f"repos/{REPOSITORY}/releases/7", method)
+
+                    # Assert
+                    self.assertEqual(1, request.call_count)
+
+    def test_asset_retry_preserves_arbitrary_bytes_and_does_not_repeat_the_first_file(self):
+        # Arrange
+        from tools.release_publication import publication
+
+        payload = b"\xff\x00\r\n\r\n\n"
+        success = mock.Mock(stdout=b"HTTP/1.1 200 OK\r\n\r\n" + payload, returncode=0)
+        failure = mock.Mock(stdout=b"HTTP/2 504\n\nbody", returncode=1)
+        assets = [{"id": number, "name": f"{number}.nupkg", "size": len(payload)} for number in (1, 2)]
+
+        # Act
+        with mock.patch("subprocess.run", side_effect=[success, failure, success]) as requests, \
+                mock.patch("tools.release_lines.github.time.sleep"):
+            data = [publication.asset_bytes(REPOSITORY, asset) for asset in assets]
+
+        # Assert
+        self.assertEqual([payload, payload], data)
+        routes = [call.args[0][-1] for call in requests.call_args_list]
+        self.assertEqual([f"repos/{REPOSITORY}/releases/assets/{i}" for i in (1, 2, 2)], routes)
+        self.assertIn("Accept: application/octet-stream", requests.call_args.args[0])
+
+
 class WorkflowJobsTests(unittest.TestCase):
     def test_large_matrix_retries_only_the_failed_page_and_keeps_the_last_gate(self):
         # Arrange
         # WHY: The required job in Doka.Scim run 52329988864 was on the last page of 86 jobs.
         # https://github.com/doka-labs/Doka.Scim/actions/runs/52329988864
-        api = mock.Mock()
         last = page(76, 86)
         last["jobs"][-1]["name"] = "required / Required"
-        api.request.side_effect = [page(1, 25), GitHubError("server", http_status=502),
-                                   page(26, 50), page(51, 75), last]
+        responses = [mock.Mock(stdout=b"HTTP/2 200\n\n" + json.dumps(body).encode(), returncode=0)
+                     for body in (page(1, 25), page(26, 50), page(51, 75), last)]
+        responses.insert(1, mock.Mock(stdout=b"HTTP/2 502\n\nbody", returncode=1))
 
         # Act
-        with mock.patch("tools.release_lines.github.time.sleep") as sleep:
-            jobs = run_jobs(api, REPOSITORY, "42")
+        with mock.patch("tools.release_lines.github.subprocess.run", side_effect=responses) as request, \
+                mock.patch("tools.release_lines.github.time.sleep") as sleep:
+            jobs = run_jobs(GitHub(), REPOSITORY, "42")
             gates = qualification.require_gate_jobs(jobs, ["required / Required"])
 
         # Assert
         self.assertEqual(list(range(1, 87)), [job["id"] for job in jobs])
         self.assertEqual(["required / Required"], gates[0]["jobs"])
-        expected = [mock.call(f"{PREFIX}{number}") for number in (1, 2, 2, 3, 4)]
-        self.assertEqual(expected, api.request.call_args_list)
+        expected = [f"{PREFIX}{number}" for number in (1, 2, 2, 3, 4)]
+        self.assertEqual(expected, [call.args[0][-1] for call in request.call_args_list])
         sleep.assert_called_once_with(1)
 
     def test_late_failed_matrix_row_blocks_an_otherwise_green_gate(self):
@@ -79,7 +138,7 @@ class WorkflowJobsTests(unittest.TestCase):
 
     def test_exhausted_retries_report_the_status_without_the_response_body(self):
         # Arrange
-        response = mock.Mock(stdout="HTTP/2.0 502 Bad Gateway\n\nprivate response", returncode=1)
+        response = mock.Mock(stdout=b"HTTP/2.0 502 Bad Gateway\n\nprivate response", returncode=1)
 
         # Act
         with mock.patch("tools.release_lines.github.subprocess.run", return_value=response) as request, \
@@ -94,18 +153,18 @@ class WorkflowJobsTests(unittest.TestCase):
 
     def test_coordinator_deadline_prevents_a_retry_that_cannot_start_in_time(self):
         # Arrange
-        api = mock.Mock()
-        api.request.side_effect = GitHubError("server", http_status=502)
+        transport = mock.Mock()
+        transport.request.side_effect = GitHubError("server", http_status=502)
+        sleep = mock.Mock(side_effect=AssertionError("Delay beyond deadline"))
+        api = PacedGitHub(transport, requests_per_hour=480, clock=lambda: 99, sleep=sleep)
 
         # Act
-        with mock.patch("tools.release_lines.github.time.monotonic", return_value=99), \
-                mock.patch("tools.release_lines.github.time.sleep") as sleep, \
-                self.assertRaises(GitHubError) as raised:
+        with self.assertRaises(GitHubError) as raised:
             run_jobs(api, REPOSITORY, 42, deadline=100)
 
         # Assert
-        self.assertEqual(502, raised.exception.http_status)
-        api.request.assert_called_once_with(PREFIX + "1", deadline=100)
+        self.assertEqual("github_deadline", raised.exception.code)
+        self.assertEqual(1, transport.request.call_count)
         sleep.assert_not_called()
 
     def test_server_wait_instruction_prevents_short_retries_for_every_transient_status(self):
@@ -115,7 +174,7 @@ class WorkflowJobsTests(unittest.TestCase):
             for value in ("120", "Thu, 31 Dec 2099 23:59:59 GMT", "0"):
                 with self.subTest(status=status, value=value):
                     # Arrange
-                    response = mock.Mock(stdout=f"HTTP/2.0 {status}\nrEtRy-AfTeR: {value}\n\nbody", returncode=1)
+                    response = mock.Mock(stdout=f"HTTP/2.0 {status}\nrEtRy-AfTeR: {value}\n\nbody".encode(), returncode=1)
 
                     # Act
                     with mock.patch("tools.release_lines.github.subprocess.run", return_value=response) as request, \
@@ -134,7 +193,7 @@ class WorkflowJobsTests(unittest.TestCase):
             with self.subTest(status=status):
                 # Arrange
                 headers = "Retry-After: Thu, 31 Dec 2099 23:59:59 GMT\n"
-                response = mock.Mock(stdout=f"HTTP/2.0 {status}\n{headers}\nbody", returncode=1)
+                response = mock.Mock(stdout=f"HTTP/2.0 {status}\n{headers}\nbody".encode(), returncode=1)
                 sleep = mock.Mock(side_effect=AssertionError("Unexpected fallback delay"))
                 api = PacedGitHub(GitHub(), requests_per_hour=480, sleep=sleep)
 
@@ -152,7 +211,7 @@ class WorkflowJobsTests(unittest.TestCase):
         for status in (401, 403, 404, 429):
             with self.subTest(status=status):
                 # Arrange
-                response = mock.Mock(stdout=f"HTTP/2.0 {status}\n\nbody", returncode=1)
+                response = mock.Mock(stdout=f"HTTP/2.0 {status}\n\nbody".encode(), returncode=1)
 
                 # Act
                 with mock.patch("tools.release_lines.github.subprocess.run", return_value=response) as request, \

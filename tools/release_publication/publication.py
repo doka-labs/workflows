@@ -28,7 +28,7 @@ from tools.release_lines.coordinator import (
     protected_head,
     read_source,
 )
-from tools.release_lines.github import GitHubError
+from tools.release_lines.github import GitHub, GitHubError
 from tools.release_publication import nuget, packages
 
 CANDIDATE = "candidate.json"
@@ -183,11 +183,13 @@ def asset_bytes(repository: str, asset: dict) -> bytes:
     # WHY: GET /releases/tags/{tag} does not return drafts, and a draft has no tag yet; the authenticated release
     # list and the asset endpoint with Accept: application/octet-stream do.
     # https://docs.github.com/en/rest/releases/assets
-    data = subprocess.run(["gh", "api", "-H", "Accept: application/octet-stream",
-                           f"repos/{repository}/releases/assets/{asset['id']}"], capture_output=True, timeout=600,
-                          check=False)
-    require(data.returncode == 0 and len(data.stdout) == asset.get("size"), f"Cannot download {asset.get('name')}.")
-    return data.stdout
+    try:
+        data = GitHub().request(f"repos/{repository}/releases/assets/{asset['id']}", binary=True, timeout=600)
+    except GitHubError as error:
+        raise PublicationError(f"Cannot download {asset.get('name')}: {error}") from error
+
+    require(len(data) == asset.get("size"), f"Cannot download {asset.get('name')}.")
+    return data
 
 
 def draft_asset_problems(repository: str, assets: dict[str, dict], expected: dict[str, str]) -> list[str]:

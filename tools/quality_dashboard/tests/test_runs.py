@@ -30,8 +30,9 @@ class Artifacts:
 
     def request(self, route, *arguments, **options):
         self.requests.append(route)
-        return {"artifacts": [{"id": index, "name": name, "expired": expired}
-                              for index, (name, expired, _) in enumerate(self.artifacts)]}
+        return {"total_count": len(self.artifacts), "artifacts": [
+            {"id": index, "name": name, "expired": expired}
+            for index, (name, expired, _) in enumerate(self.artifacts)]}
 
     def download(self, repository, artifact):
         self.downloads.append(artifact["name"])
@@ -190,7 +191,7 @@ class RecoverTests(unittest.TestCase):
         document, kept = runs.recover(self.api, REPOSITORY, self.document, download=self.api.download)
 
         # Assert
-        self.assertEqual((self.document, "The artifact list of the run has no artifacts field."),
+        self.assertEqual((self.document, "Workflow artifacts listing is inconsistent."),
                          (document, kept))
 
 

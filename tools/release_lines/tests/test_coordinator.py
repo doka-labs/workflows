@@ -480,16 +480,35 @@ class GitHubTimeoutTests(unittest.TestCase):
         from tools.release_lines.github import GitHub
 
         # Act
-        with mock.patch("subprocess.run", side_effect=subprocess.TimeoutExpired(["gh"], 60)):
-            with self.assertRaises(GitHubError) as raised:
-                GitHub().request("repos/doka-labs/Example/branches/main?x=1")
+        with mock.patch("subprocess.run", side_effect=subprocess.TimeoutExpired(["gh"], 60)) as request, \
+                mock.patch("tools.release_lines.github.time.monotonic", side_effect=[0, 60]), \
+                self.assertRaises(GitHubError) as raised:
+            GitHub().request("repos/doka-labs/Example/branches/main?x=1")
 
         # Assert
         self.assertEqual("github_timeout", raised.exception.code)
+        self.assertEqual(1, request.call_count)
         self.assertNotIn("x=1", str(raised.exception))
 
 
 class RequestPacingTests(unittest.TestCase):
+    def test_transient_retries_each_consume_a_request_slot(self):
+        # Arrange
+        route = "repos/example/project/branches/main"
+        failed = GitHubError("server", http_status=502)
+        fake = FakeApi({("GET", route): [failed, failed, {}]})
+        clock = FakeClock()
+        client = PacedGitHub(fake, requests_per_hour=2, clock=clock, sleep=clock.sleep)
+
+        # Act
+        with self.assertRaises(GitHubError) as raised:
+            client.request(route, deadline=60)
+
+        # Assert
+        self.assertEqual("github_deadline", raised.exception.code)
+        self.assertEqual(2, len(fake.calls))
+        self.assertEqual(1, clock.now)
+
     def test_shared_budget_covers_every_request(self):
         # Arrange
         route = "repos/example/project/actions/runs/1"
@@ -573,10 +592,10 @@ class RequestPacingTests(unittest.TestCase):
         route = "repos/example/project/actions/runs/1"
         responses = [
             subprocess.CompletedProcess(["gh"], 1, stdout=(
-                'HTTP/2 403\nRetry-After: 20\nX-RateLimit-Remaining: 0\nX-RateLimit-Reset: 1030\n\n'
-                '{"message":"API rate limit exceeded"}'), stderr=""),
+                b'HTTP/2 403\nRetry-After: 20\nX-RateLimit-Remaining: 0\nX-RateLimit-Reset: 1030\n\n'
+                b'{"message":"API rate limit exceeded"}'), stderr=""),
             subprocess.CompletedProcess(["gh"], 0, stdout=(
-                'HTTP/2 200\nx-ratelimit-remaining: 0\nx-ratelimit-reset: 1060\n\n{"ok":true}'), stderr=""),
+                b'HTTP/2 200\nx-ratelimit-remaining: 0\nx-ratelimit-reset: 1060\n\n{"ok":true}'), stderr=""),
         ]
         clock = FakeClock()
         client = PacedGitHub(GitHub(), requests_per_hour=480, clock=clock, sleep=clock.sleep,

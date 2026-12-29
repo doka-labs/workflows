@@ -84,26 +84,13 @@ jobs:
           gh auth setup-git --hostname github.com
           git fetch --no-tags --depth=1 origin "$BASE_SHA"
 
-      # WHY: Doka.Scim job 161892736046 lost the connection to GetSignedArtifactURL after 65 of
-      # 66 downloads. Retry the transfer once, never the gate. The original outcome survives
-      # continue-on-error. The second download is mandatory on failure and starts in a separate
-      # directory so a partial first set cannot contribute to the measurement.
-      # https://docs.github.com/en/actions/reference/workflows-and-actions/contexts#steps-context
-      # https://github.com/actions/download-artifact/blob/9000827ccba6bdab643e8b6fd33ac0654aef8333/action.yml
+      # WHY: $/ pins the shared download to the gate's SHA. Its isolated attempts keep partial reports out of coverage.
+      # https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#jobsjob_idstepsuses
       - name: Download this run's coverage reports
-        id: download
-        continue-on-error: true
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        uses: $/.github/actions/download-artifact
         with:
           pattern: ${{ inputs.reports-pattern }}
           path: ${{ runner.temp }}/coverage
-
-      - name: Retry the coverage download in a clean directory
-        if: steps.download.outcome == 'failure'
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          pattern: ${{ inputs.reports-pattern }}
-          path: ${{ runner.temp }}/coverage-retry
 
       - name: Enforce the coverage policy
         id: gate
@@ -111,7 +98,6 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           SOURCE_CHECKOUT_ROOTS: ${{ inputs.source-checkout-roots }}
-          REPORT_DIRECTORY: ${{ steps.download.outcome == 'success' && 'coverage' || 'coverage-retry' }}
           BASE_REF: ${{ github.base_ref }}
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
           RELEASE_VERSION: ${{ inputs.release-version }}
@@ -149,7 +135,7 @@ jobs:
           # WHY: A failed gate still writes its evidence, which names the thresholds it missed; the step reports
           # whether the file exists so the upload below runs for a failed gate and not for an invalid report.
           status=0
-          python3 -E -s -m tools.coverage --reports "$RUNNER_TEMP/$REPORT_DIRECTORY" \
+          python3 -E -s -m tools.coverage --reports "$RUNNER_TEMP/coverage" \
             --policy "$GITHUB_WORKSPACE/repository/.github/coverage-policy.json" \
             --release-policy "$GITHUB_WORKSPACE/repository/.github/release-policy.json" \
             --repository-root "$GITHUB_WORKSPACE/repository" \

@@ -10,6 +10,7 @@ from tools.release_lines.tests.test_evidence_binding import VERSION
 from tools.release_publication.tests.test_evidence_assets import EvidenceAssetTestCase
 
 REPOSITORY = "doka-labs/Example"
+FLOORS = {"maximumLineDropPercentagePoints": 1, "maximumBranchDropPercentagePoints": 1}
 
 
 class Releases:
@@ -44,7 +45,7 @@ class Releases:
 
 # WHY: GitHub turns a "::notice::" line of the test log into an annotation of the run, so the tests capture it.
 SUM_NOTICE = (f"::notice::v{VERSION}: the test counts are the sum over the runs: "
-              "The artifact list of the run has no artifacts field.\n")
+              "Workflow artifacts listing is inconsistent.\n")
 
 
 class CatalogTestCase(EvidenceAssetTestCase):
@@ -236,8 +237,6 @@ def measured(document, covered, total):
 
 
 class ComparisonTests(CatalogTestCase):
-    FLOORS = {"maximumLineDropPercentagePoints": 1, "maximumBranchDropPercentagePoints": 1}
-
     def setUp(self):
         super().setUp()
         self.head = evidence.parse((self.directory / "coverage-evidence.json").read_bytes())
@@ -247,7 +246,7 @@ class ComparisonTests(CatalogTestCase):
         head = self.head
 
         # Act
-        result = comparison.compare(None, head, self.FLOORS)
+        result = comparison.compare(None, head, FLOORS)
 
         # Assert
         self.assertEqual(("unavailable", []), (result["status"], result["problems"]))
@@ -257,7 +256,7 @@ class ComparisonTests(CatalogTestCase):
         base = measured(self.head, 9, 10)
 
         # Act
-        result = comparison.compare(base, measured(self.head, 8, 10), self.FLOORS)
+        result = comparison.compare(base, measured(self.head, 8, 10), FLOORS)
 
         # Assert
         self.assertEqual(["Line coverage dropped by 10.00 percentage points; at most 1.00 are allowed."],
@@ -268,7 +267,7 @@ class ComparisonTests(CatalogTestCase):
         base = measured(self.head, 900, 1000)
 
         # Act
-        result = comparison.compare(base, measured(self.head, 895, 1000), self.FLOORS)
+        result = comparison.compare(base, measured(self.head, 895, 1000), FLOORS)
 
         # Assert
         self.assertEqual(([], -0.5), (result["problems"], round(result["lines"], 6)))
@@ -301,7 +300,7 @@ class ComparisonTests(CatalogTestCase):
         base = measured(self.head, 5, 10)
 
         # Act
-        result = comparison.compare(base, measured(self.head, 8, 10), self.FLOORS)
+        result = comparison.compare(base, measured(self.head, 8, 10), FLOORS)
 
         # Assert
         self.assertEqual(30.0, round(result["lines"], 6))
@@ -322,7 +321,7 @@ class ComparisonTests(CatalogTestCase):
         base["evaluation"]["findings"][0]["assembly"] = "Doka.Other"
 
         # Act
-        result = comparison.compare(base, measured(self.head, 1, 10), self.FLOORS)
+        result = comparison.compare(base, measured(self.head, 1, 10), FLOORS)
 
         # Assert
         self.assertEqual(("changed-scope", None, []), (result["status"], result["lines"], result["problems"]))
@@ -342,11 +341,9 @@ class ComparisonTests(CatalogTestCase):
 
 
 class RegressionCheckTests(CatalogTestCase):
-    FLOORS = {"maximumLineDropPercentagePoints": 1, "maximumBranchDropPercentagePoints": 1}
-
     def check(self, version="1.5.0"):
         head = evidence.parse((self.directory / "coverage-evidence.json").read_bytes())
-        policy = {**head["policy"]["snapshot"], "regression": self.FLOORS}
+        policy = {**head["policy"]["snapshot"], "regression": FLOORS}
         return qualification.check_regression(self.fake, REPOSITORY, measured(head, 1, 10), policy, version=version,
                                               line="refs/heads/main", verify=self.fake.verify,
                                               download=self.fake.download)

@@ -83,9 +83,14 @@ def recover(api, repository: str, document: dict, *, download=artifacts.content)
     found: dict[tuple[str, str], dict] = {}
     problem = "a result file of the release run is no longer among its artifacts"
     try:
-        # WHY: Every artifact is considered, not only the newest of each name: after a re-run the file with the
-        # attested digest may be in the artifact of the earlier attempt.
+        # WHY: Historical counts can be recovered from any available attempt with the attested
+        # digest. Skip expired archives here because the dashboard can retain the signed sum
+        # if a file is missing. Release qualification requires the newest matching attempt.
+        # https://docs.github.com/en/rest/actions/artifacts#download-an-artifact
         for artifact in artifacts.listed(api, repository, document["identity"]["runId"]):
+            if artifact.get("expired") is not False:
+                continue
+
             # WHY: The run also holds packages, coverage reports and the site; nothing more is downloaded once
             # every result file is found.
             if {digest for digest, _ in found} == wanted:

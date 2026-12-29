@@ -137,17 +137,19 @@ jobs:
             --output "$RUNNER_TEMP/test-results"
 
       # WHY: Package validation runs on the archives the candidate ships, from the same artifact the candidate job
-      # downloads; qualification-only runs pack them as well.
+      # downloads. Qualification-only runs pack them as well. Both named downloads below use $/ to keep
+      # the package and coverage handoffs at the qualification workflow's SHA.
       # https://learn.microsoft.com/dotnet/fundamentals/apicompat/global-tool
+      # https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#jobsjob_idstepsuses
       - name: Download this run's packed archives
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        uses: $/.github/actions/download-artifact
         with:
           name: ${{ inputs.packages-artifact }}
           path: ${{ runner.temp }}/packages
 
       - name: Download this run's coverage evidence
         if: inputs.coverage-evidence-artifact != ''
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        uses: $/.github/actions/download-artifact
         with:
           name: ${{ inputs.coverage-evidence-artifact }}
           path: ${{ runner.temp }}/coverage-evidence

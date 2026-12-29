@@ -53,39 +53,90 @@ def _unique_object(pairs: list[tuple[str, Any]]) -> dict:
     return result
 
 
+def _retry_delay(method: str, error: GitHubError, retries: int) -> int | None:
+    # WHY: A GET can recover after a transport failure, an internal server error (500)
+    # or a gateway or availability problem (502-504). An unsupported operation (501)
+    # will not improve with a short wait. Leave rate limits and Retry-After to the caller.
+    # Our two retries wait one then two seconds to space out requests while spending
+    # at most three seconds of the original budget on short backoff.
+    # https://www.rfc-editor.org/rfc/rfc9110#section-15.6
+    # https://docs.github.com/en/rest/using-the-rest-api/troubleshooting-the-rest-api#timeouts
+    if method != "GET" or retries >= 2 or error.rate_limited or error.has_retry_after:
+        return None
+
+    if error.http_status in (500, 502, 503, 504) or error.code in ("github_timeout", "github_request_failed"):
+        return 2 ** retries
+
+    return None
+
+
 class GitHub:
     """Send bounded REST requests through `gh api`, which reads GH_TOKEN from the environment."""
 
     def request(self, route: str, method: str = "GET", payload: dict | None = None, *, timeout: float = 60,
-                on_exhausted: Callable[[int], None] | None = None) -> Any:
-        """Return the parsed JSON body, or None for an empty 204, and raise on any non-2xx status."""
+                on_exhausted: Callable[[int], None] | None = None, binary: bool = False,
+                retry: bool = True) -> Any:
+        """Retry only the affected GET within the original time budget."""
+        # WHY: Never replay a mutation whose outcome is unknown. The paced client counts
+        # its own retries against its shared budget and therefore requests single attempts.
+        # https://www.rfc-editor.org/rfc/rfc9110#section-9.2.2
+        deadline = time.monotonic() + timeout
+        remaining = timeout
+        retries = 0
+        while True:
+            try:
+                return self._send(route, method, payload, remaining, on_exhausted, binary)
+            except GitHubError as error:
+                delay = _retry_delay(method, error, retries)
+                if not retry or delay is None or time.monotonic() + delay >= deadline:
+                    raise
+
+                time.sleep(delay)
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise
+
+                retries += 1
+
+    def _send(self, route: str, method: str, payload: dict | None, timeout: float,
+              on_exhausted: Callable[[int], None] | None, binary: bool) -> Any:
+        # WHY: --include exposes the final status even for a redirected ZIP. Split the headers
+        # before decoding so arbitrary package bytes and line endings survive unchanged.
+        # https://cli.github.com/manual/gh_api
+
+        # WHY: Request octet-stream to get release asset bytes instead of metadata.
+        # The Actions ZIP endpoint rejected that header with HTTP 415 when replaying
+        # Doka.Scim run 52137833944. Its standard REST request redirects to the ZIP.
+        # https://docs.github.com/en/rest/actions/artifacts#download-an-artifact
+        # https://docs.github.com/en/rest/releases/assets#get-a-release-asset
+        asset = binary and "/releases/assets/" in route
+        accept = "application/octet-stream" if asset else "application/vnd.github+json"
         command = ["gh", "api", "--include", "--hostname", "github.com", "--method", method,
-                   "-H", "Accept: application/vnd.github+json", "-H", f"X-GitHub-Api-Version: {API_VERSION}", route]
+                   "-H", f"Accept: {accept}", "-H", f"X-GitHub-Api-Version: {API_VERSION}", route]
         if payload is not None:
             command.extend(["--input", "-"])
 
         try:
-            completed = subprocess.run(command, input=json.dumps(payload) if payload is not None else None,
-                                       capture_output=True, text=True, timeout=timeout, check=False)
+            completed = subprocess.run(command, input=json.dumps(payload).encode() if payload is not None else None,
+                                       capture_output=True, timeout=timeout, check=False)
         except subprocess.TimeoutExpired as error:
             raise GitHubError(f"GitHub did not answer {method} {route.split('?', 1)[0]} in time.",
                               code="github_timeout") from error
 
-        if len(completed.stdout) > MAX_RESPONSE_BYTES + 65536:
+        if not binary and len(completed.stdout) > MAX_RESPONSE_BYTES + 65536:
             raise GitHubError("GitHub response exceeded its size bound.", code="github_response_limit")
 
         # WHY: --include exposes the HTTP status, which the coordinator needs to tell a not-yet-visible run (404)
         # from other failures; stderr and error bodies are untrusted text (as in SafeMigrations' coordinator).
-        headers, separator, body = completed.stdout.partition("\r\n\r\n")
-        if not separator:
-            headers, separator, body = completed.stdout.partition("\n\n")
-
+        boundary = re.search(rb"\r?\n\r?\n", completed.stdout[:65540])
+        headers = completed.stdout[:boundary.start()].decode("latin-1") if boundary else ""
         first = headers.splitlines()[0] if headers else ""
         status = re.fullmatch(r"HTTP/[0-9.]+ ([1-5][0-9]{2})(?: [^\r\n]*)?", first)
-        if not separator or len(headers) > 65536 or status is None:
+        if boundary is None or len(headers) > 65536 or status is None:
             code = "github_request_failed" if completed.returncode else "github_invalid_response"
             raise GitHubError("GitHub did not return a bounded HTTP response.", code=code)
 
+        body = completed.stdout[boundary.end():]
         http_status = int(status[1])
         # WHY: GitHub uses these headers to tell clients when an exhausted primary or secondary budget resets.
         # https://docs.github.com/en/rest/using-the-rest-api/rate-limits-for-the-rest-api#exceeding-the-rate-limit
@@ -109,7 +160,7 @@ class GitHub:
                 operation = "repository contents"
 
             # WHY: Retry-After can be an HTTP date or a delay in seconds. Its presence alone
-            # rules out the short job retries. Only GitHub's rate-limit handling needs seconds.
+            # rules out short retries. Only GitHub's rate-limit handling needs seconds.
             # https://www.rfc-editor.org/rfc/rfc9110#section-10.2.3
             # https://docs.github.com/en/rest/using-the-rest-api/best-practices-for-using-the-rest-api#handle-rate-limit-errors-appropriately
             raise GitHubError(f"GitHub {operation} request failed (HTTP {http_status}).", code="github_http_error",
@@ -123,6 +174,9 @@ class GitHub:
 
         if rate_reset is not None and on_exhausted is not None:
             on_exhausted(rate_reset)
+
+        if binary:
+            return body
 
         if http_status == 204 and not body.strip():
             return None
@@ -138,7 +192,7 @@ def _numeric_header(headers: dict[str, str], name: str) -> int | None:
     return int(value) if re.fullmatch(r"[0-9]{1,12}", value) else None
 
 
-def _rate_message(body: str) -> bool:
+def _rate_message(body: bytes) -> bool:
     try:
         data = json.loads(body)
     except ValueError:
@@ -175,7 +229,7 @@ class PacedGitHub:
 
     def request(self, route: str, method: str = "GET", payload: dict | None = None, *,
                 deadline: float | None = None) -> Any:
-        """Pace every request and retry only a rate-limited read that fits its deadline."""
+        """Count every attempt against the shared budget and the caller's deadline."""
         until = self._clock() + 300 if deadline is None else deadline
         retries = 0
         while self._lock.acquire(timeout=max(0.0, until - self._clock())):
@@ -192,8 +246,14 @@ class PacedGitHub:
                     # https://docs.github.com/en/rest/using-the-rest-api/best-practices-for-using-the-rest-api
                     try:
                         return self._api.request(route, method, payload, timeout=min(60, until - now),
-                                                 on_exhausted=self._defer_until_reset)
+                                                 on_exhausted=self._defer_until_reset, retry=False)
                     except GitHubError as error:
+                        delay = _retry_delay(method, error, retries)
+                        if delay is not None:
+                            self._ready = max(self._ready, self._clock() + delay)
+                            retries += 1
+                            continue
+
                         # WHY: A server date must not fall through to the default 60-second delay.
                         # https://www.rfc-editor.org/rfc/rfc9110#section-10.2.3
                         if not error.rate_limited or (error.has_retry_after and error.retry_after is None):
@@ -224,63 +284,53 @@ class PacedGitHub:
         raise GitHubError("The GitHub request could not complete within its time budget.", code="github_deadline")
 
 
-def _job_page(api, route: str, deadline: float | None) -> dict:
-    # WHY: Retry only this idempotent read, never a dispatch. Leave rate limits and explicit
-    # Retry-After delays to the caller. A permanent failure must still prevent attestation.
-    # https://www.rfc-editor.org/rfc/rfc9110#section-9.2.2
-    # https://docs.github.com/en/rest/using-the-rest-api/troubleshooting-the-rest-api#timeouts
-    retries = 0
-    while True:
-        try:
-            return api.request(route) if deadline is None else api.request(route, deadline=deadline)
-        except GitHubError as error:
-            delay = 2 ** retries
-            if (retries >= 2 or error.http_status not in (500, 502, 503, 504) or error.rate_limited
-                    or error.has_retry_after
-                    or (deadline is not None and time.monotonic() + delay >= deadline)):
-                raise
-
-            retries += 1
-            time.sleep(delay)
-
-
 def run_jobs(api, repository: str, run_id: str | int, *, attempt: str | None = None,
              deadline: float | None = None) -> list[dict]:
     """Read the complete latest job list or the exact attempt that produced a report."""
-    # WHY: Doka.Scim run 52329988864 returned HTTP 502 at 100 jobs per page. Pages of 25
-    # returned all 86 jobs. Keep the 10,000-job bound and allow a final empty page.
+    # WHY: Reading Doka.Scim's 86 jobs returned HTTP 502 at 100 jobs per page.
+    # Pages of 25 reached the required gate on page four and let us retry just one page.
+    # https://github.com/doka-labs/Doka.Scim/actions/runs/52329988864
     # https://docs.github.com/en/rest/using-the-rest-api/troubleshooting-the-rest-api#timeouts
-    # https://docs.github.com/en/rest/actions/workflow-jobs#list-jobs-for-a-workflow-run
-    size = 25
     route = f"attempts/{attempt}/jobs?" if attempt is not None else "jobs?filter=latest&"
-    jobs, seen, total = [], set(), None
+    return run_items(api, f"repos/{repository}/actions/runs/{run_id}/{route}", "jobs",
+                     size=25, limit=10000, deadline=deadline)
 
-    for page in range(1, 10000 // size + 2):
-        path = f"repos/{repository}/actions/runs/{run_id}/{route}per_page={size}&page={page}"
-        response = _job_page(api, path, deadline)
-        entries = response.get("jobs") if isinstance(response, dict) else None
+
+def run_items(api, route: str, field: str, *, size: int, limit: int, deadline: float | None = None) -> list[dict]:
+    """Validate all pages before filtering expired artifacts or selecting gate jobs."""
+    # WHY: A missing matrix row can hide a failure or drop an entire test run from the evidence.
+    # Both endpoints return total_count and numeric IDs. Count all rows, including expired artifacts.
+    # https://docs.github.com/en/rest/actions/artifacts#list-workflow-run-artifacts
+    # https://docs.github.com/en/rest/actions/workflow-jobs#list-jobs-for-a-workflow-run
+    items, seen, total = [], set(), None
+    code = "jobs_invalid" if field == "jobs" else "github_invalid_response"
+    for page in range(1, limit // size + 2):
+        path = f"{route}per_page={size}&page={page}"
+        response = api.request(path) if deadline is None else api.request(path, deadline=deadline)
+        entries = response.get(field) if isinstance(response, dict) else None
         count = response.get("total_count") if isinstance(response, dict) else None
-        if (type(count) is not int or not 0 < count <= 10000 or not isinstance(entries, list)
-                or len(entries) > size or len(jobs) + len(entries) > count or (total is not None and total != count)):
-            raise GitHubError("Workflow job listing is inconsistent.", code="jobs_invalid")
+        if (type(count) is not int or not 0 <= count <= limit or (field == "jobs" and count == 0)
+                or not isinstance(entries, list) or len(entries) > size or len(items) + len(entries) > count
+                or (total is not None and total != count)):
+            raise GitHubError(f"Workflow {field} listing is inconsistent.", code=code)
 
         total = count
-        for job in entries:
-            identity = job.get("id") if isinstance(job, dict) else None
-            if type(identity) is not int or identity in seen or not isinstance(job.get("name"), str):
-                raise GitHubError("Workflow job listing repeats or lacks a job.", code="jobs_invalid")
+        for item in entries:
+            identity = item.get("id") if isinstance(item, dict) else None
+            if type(identity) is not int or identity in seen or not isinstance(item.get("name"), str):
+                raise GitHubError(f"Workflow {field} listing repeats or lacks an entry.", code=code)
 
             seen.add(identity)
-            jobs.append(job)
+            items.append(item)
 
-        # WHY: A full page can coincide with a stale total. A missing matrix row could hide a failed gate.
+        # WHY: A full page can coincide with a stale total. Allow a final empty page even at the limit.
         if len(entries) < size:
-            if len(jobs) != total:
-                raise GitHubError("Job listing ended before the reported total.", code="jobs_invalid")
+            if len(items) != total:
+                raise GitHubError(f"Workflow {field} listing ended before the reported total.", code=code)
 
-            return jobs
+            return items
 
-    raise GitHubError("Job listing exceeded its page bound.", code="jobs_invalid")
+    raise GitHubError(f"Workflow {field} listing exceeded its page bound.", code=code)
 
 
 def failure_observation(error: BaseException) -> dict:

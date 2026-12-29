@@ -219,8 +219,7 @@ class QualificationReportTests(BindingTestCase):
                 mock.patch.object(qualification, "test_projects", return_value={}), \
                 mock.patch.object(qualification, "require_package_validation", return_value=[]), \
                 mock.patch.object(qualification, "check_regression", return_value=REGRESSION), \
-                mock.patch.object(artifacts, "subprocess") as transport:
-            transport.run.return_value = mock.Mock(stdout=data, returncode=0)
+                mock.patch.object(artifacts.GitHub, "request", return_value=data) as transport:
 
             # Act
             result = qualification.qualify(api, environment, self.root, version=VERSION, qualification_only=False,
@@ -228,6 +227,7 @@ class QualificationReportTests(BindingTestCase):
                                            coverage_path=path)
 
         # Assert
+        transport.assert_called_once_with("repos/doka-labs/Example/actions/artifacts/123/zip", binary=True, timeout=600)
         predicate = json.loads((output / "qualification.json").read_bytes())
         self.assertTrue(result["evidence"])
         self.assertEqual(producer, predicate["reportProducer"])
