@@ -4,6 +4,7 @@ from unittest import mock
 
 from tools.release_lines import qualification
 from tools.release_lines.github import GitHub, GitHubError, PacedGitHub, run_jobs
+from tools.release_publication import publication
 
 REPOSITORY = "doka-labs/Example"
 PREFIX = f"repos/{REPOSITORY}/actions/runs/42/jobs?filter=latest&per_page=25&page="
@@ -51,10 +52,25 @@ class GitHubReadTests(unittest.TestCase):
                     # Assert
                     self.assertEqual(1, request.call_count)
 
+    def test_download_rejects_both_short_and_oversized_release_assets(self):
+        # Arrange
+        # WHY: The release API gives the size in bytes independently of the download.
+        # A successful transfer alone cannot establish that the expected file arrived.
+        # https://docs.github.com/en/rest/releases/assets#get-a-release-asset
+        asset = {"id": 9, "name": "candidate.json", "size": 2}
+
+        for data in (b"{", b"{}\n"):
+            with self.subTest(data=data):
+                # Act
+                with mock.patch.object(GitHub, "request", return_value=data), \
+                        self.assertRaises(publication.PublicationError) as raised:
+                    publication.asset_bytes(REPOSITORY, asset)
+
+                # Assert
+                self.assertIn(asset["name"], str(raised.exception))
+
     def test_asset_retry_preserves_arbitrary_bytes_and_does_not_repeat_the_first_file(self):
         # Arrange
-        from tools.release_publication import publication
-
         payload = b"\xff\x00\r\n\r\n\n"
         success = mock.Mock(stdout=b"HTTP/1.1 200 OK\r\n\r\n" + payload, returncode=0)
         failure = mock.Mock(stdout=b"HTTP/2 504\n\nbody", returncode=1)

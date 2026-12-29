@@ -25,7 +25,8 @@ class WorkflowExecutionContractTests(unittest.TestCase):
         # WHY: In a reusable workflow $/ resolves against the called repository at its SHA.
         # A local ./ action could come from a different checkout in the caller's workspace.
         # https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#jobsjob_idstepsuses
-        expected = {"coverage-gate.yml": ["coverage"], "package-check.yml": ["packages"],
+        expected = {"self-check.yml": ["download-check"], "coverage-gate.yml": ["coverage"],
+                    "package-check.yml": ["packages"],
                     "release-qualification.yml": ["packages", "coverage-evidence"],
                     "release-candidate.yml": ["packages", "evidence", "packages", "handoff", "packages", "handoff"]}
 

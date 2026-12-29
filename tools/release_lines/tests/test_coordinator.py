@@ -492,6 +492,29 @@ class GitHubTimeoutTests(unittest.TestCase):
 
 
 class RequestPacingTests(unittest.TestCase):
+    def test_paced_client_has_one_retry_budget_across_both_layers(self):
+        # Arrange
+        from unittest import mock
+
+        from tools.release_lines.github import GitHub
+
+        # WHY: Count actual gh calls. A retry inside the REST client would bypass
+        # the coordinator's pacing and multiply three attempts into nine.
+        # https://docs.github.com/en/rest/using-the-rest-api/best-practices-for-using-the-rest-api#avoid-concurrent-requests
+        clock = FakeClock()
+        client = PacedGitHub(GitHub(), requests_per_hour=480, clock=clock, sleep=clock.sleep)
+        failure = mock.Mock(returncode=1, stdout=b"HTTP/2 502\n\n")
+
+        # Act
+        with mock.patch("subprocess.run", return_value=failure) as requests, \
+                mock.patch("tools.release_lines.github.time.sleep", side_effect=clock.sleep), \
+                self.assertRaises(GitHubError) as raised:
+            client.request(f"repos/{REPOSITORY}/branches/main")
+
+        # Assert
+        self.assertEqual(502, raised.exception.http_status)
+        self.assertEqual(3, requests.call_count)
+
     def test_transient_retries_each_consume_a_request_slot(self):
         # Arrange
         route = "repos/example/project/branches/main"

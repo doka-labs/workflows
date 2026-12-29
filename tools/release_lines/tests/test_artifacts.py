@@ -97,6 +97,26 @@ class DownloadTests(unittest.TestCase):
                 fetch.assert_not_called()
                 self.assertEqual([], self.files())
 
+    def test_interrupted_zip_after_http_success_retries_the_same_artifact(self):
+        # Arrange
+        # WHY: gh can print the success headers before copying the body fails.
+        # Only a successful exit makes the ZIP safe to pass to the extractor.
+        # https://github.com/cli/cli/blob/v2.106.1/pkg/cmd/api/api.go#L514
+        body = archive({"test.trx": b"result"})
+        response = b"HTTP/2 200\r\n\r\n" + body
+        interrupted = mock.Mock(returncode=1, stdout=response[:-1])
+        complete = mock.Mock(returncode=0, stdout=response)
+
+        # Act
+        with mock.patch("subprocess.run", side_effect=[interrupted, complete]) as requests, \
+                mock.patch("tools.release_lines.github.time.sleep"):
+            result = artifacts.content(REPOSITORY, {"id": 42})
+
+        # Assert
+        self.assertEqual(body, result)
+        self.assertEqual([f"repos/{REPOSITORY}/actions/artifacts/42/zip"] * 2,
+                         [call.args[0][-1] for call in requests.call_args_list])
+
     def test_connection_reset_retries_only_the_last_zip(self):
         # Arrange
         entries = [(f"test-results-{index}", None) for index in range(67)]
