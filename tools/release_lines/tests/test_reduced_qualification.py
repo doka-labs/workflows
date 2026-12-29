@@ -44,8 +44,9 @@ class Qualifications:
 
     def request(self, route):
         if "/jobs?" in route:
-            return {"jobs": [{"name": REQUIRED, "status": "completed", "conclusion": "success"},
-                             {"name": "conformance / Conformance", "status": "completed", "conclusion": "failure"}]}
+            return {"total_count": 2, "jobs": [
+                {"id": 1, "name": REQUIRED, "status": "completed", "conclusion": "success"},
+                {"id": 2, "name": "conformance / Conformance", "status": "completed", "conclusion": "failure"}]}
 
         path, query = route.split("?")
         key = path.split("sha256:")[1], parse_qs(query)["predicate_type"][0]

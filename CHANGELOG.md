@@ -13,6 +13,29 @@ entries stay under Unreleased.
 
 ## [Unreleased]
 
+## [0.15.1] - 2026-12-29
+
+### Fixed
+
+- PR attestations, release qualification and scheduled checks read jobs in
+  pages of 25. Job and artifact listings reject missing rows and duplicate
+  IDs. Runs with exactly 1,000 artifacts are now accepted. Qualification
+  fails if the latest matching test result has expired, even when an
+  earlier attempt's artifact is still available.
+- The shared GitHub client retries transient GET failures up to twice within
+  the request budget and respects GitHub's rate limits and `Retry-After`.
+  Only the affected page, ZIP or release asset is requested again.
+  The client never replays writes. HTTP errors name
+  the status and distinguish job, branch and content reads.
+- Coverage, package checks, qualification and candidate jobs retry a failed
+  artifact download once in a separate directory. Only the successful
+  download supplies files to the next step.
+
+### Changed
+
+- Self Check uploads a small file, downloads it through the shared
+  composite action before checkout and compares the bytes on every run.
+
 ## [0.15.0] - 2026-12-28
 
 ### Added

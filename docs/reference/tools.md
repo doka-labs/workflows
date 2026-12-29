@@ -16,9 +16,14 @@ node --test tools/quality_dashboard/tests/*.test.mjs
 
 ## Self check
 
-`self-check.yml` runs on every pull request and push to `main`: actionlint
-1.7.12 (downloaded from its release and checked against the published
-checksum) and the tool tests on `ubuntu-26.04`. The tests include
+`self-check.yml` runs on every pull request and push to `main`. The lint
+job checks the downloaded actionlint 1.7.12 against its published checksum.
+Before checkout, the Tool Tests job uploads a text file containing the
+commit SHA and run attempt, downloads it through
+`$/.github/actions/download-artifact` and compares the bytes. Each attempt
+uses its own artifact name so a rerun cannot reuse a previous upload.
+
+The tool tests run on `ubuntu-26.04`. They include
 `tools/repository_checks/`: every `actions/upload-artifact` step in this
 repository must name individual text evidence files (`.json`, `.log`, `.trx`,
 `.txt`, `.sql`, `.md`, `.xml`, `.csv`, `.sarif`), with no directories,

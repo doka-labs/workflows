@@ -10,42 +10,29 @@ from __future__ import annotations
 
 import fnmatch
 import io
-import subprocess
 import zipfile
 from pathlib import Path, PurePosixPath
 
-from tools.release_lines.github import GitHubError
-
-# WHY: A bound on the pages of the artifact list; a run with more artifacts is refused instead of read in part.
-MAX_PAGES = 10
+from tools.release_lines.github import GitHub, GitHubError, run_items
 
 
 def content(repository: str, artifact: dict) -> bytes:
     """Download one artifact as its ZIP archive."""
-    # WHY: The endpoint redirects to a short-lived URL, which gh follows; the token needs actions: read.
+    # WHY: Retry the API request for this ID to get a fresh short-lived redirect without
+    # repeating earlier downloads. gh follows the redirect and needs actions: read.
     # https://docs.github.com/en/rest/actions/artifacts#download-an-artifact
-    data = subprocess.run(["gh", "api", f"repos/{repository}/actions/artifacts/{artifact['id']}/zip"],
-                          capture_output=True, timeout=600, check=False)
-    if data.returncode != 0:
-        raise GitHubError(f"Cannot download the artifact {artifact.get('name')}.")
-
-    return data.stdout
+    return GitHub().request(f"repos/{repository}/actions/artifacts/{artifact['id']}/zip", binary=True, timeout=600)
 
 
 def listed(api, repository: str, run_id: int) -> list[dict]:
-    """Return the artifacts of a run that still exist."""
-    found = []
-    for page in range(1, MAX_PAGES + 1):
-        response = api.request(f"repos/{repository}/actions/runs/{run_id}/artifacts?per_page=100&page={page}")
-        entries = response.get("artifacts") if isinstance(response, dict) else None
-        if not isinstance(entries, list):
-            raise GitHubError("The artifact list of the run has no artifacts field.")
-
-        found += [entry for entry in entries if not entry.get("expired")]
-        if len(entries) < 100:
-            return found
-
-    raise GitHubError(f"The run has more than {MAX_PAGES * 100} artifacts.")
+    """Return the complete inventory, including expired artifacts."""
+    # WHY: Doka.Scim returned 140 artifacts in two pages. Count expired entries toward
+    # total_count before filtering. Our 1,000-item limit bounds the inventory to ten
+    # full pages plus a final check for unexpected entries.
+    # https://github.com/doka-labs/Doka.Scim/actions/runs/52137833944
+    # https://docs.github.com/en/rest/actions/artifacts#list-workflow-run-artifacts
+    return run_items(api, f"repos/{repository}/actions/runs/{run_id}/artifacts?", "artifacts",
+                     size=100, limit=1000)
 
 
 def newest(entries: list[dict]) -> list[dict]:
@@ -69,6 +56,12 @@ def download(api, repository: str, run_id: int, pattern: str, output: Path, *, f
         name = artifact["name"]
         if not fnmatch.fnmatchcase(name, pattern):
             continue
+
+        # WHY: An expired matrix result cannot be replaced with an older attempt or silently
+        # omitted. Other runs of the same assembly could still satisfy the project check.
+        # https://docs.github.com/en/rest/actions/artifacts#list-workflow-run-artifacts
+        if artifact.get("expired") is not False:
+            raise GitHubError(f"The artifact {name} is no longer available.")
 
         # WHY: The name becomes a directory and every member a path below it; neither may leave that directory.
         if name in ("", ".", "..") or "/" in name or "\\" in name:

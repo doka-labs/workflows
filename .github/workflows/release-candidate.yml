@@ -89,15 +89,17 @@ jobs:
         with:
           global-json-file: repository/global.json
 
+      # WHY: All candidate and attestation jobs use $/ so their download logic follows one workflow pin.
+      # https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#jobsjob_idstepsuses
       - name: Download the packages
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        uses: $/.github/actions/download-artifact
         with:
           name: ${{ inputs.packages-artifact }}
           path: ${{ runner.temp }}/packages
 
       - name: Download the qualified evidence
         if: inputs.evidence-artifact != ''
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        uses: $/.github/actions/download-artifact
         with:
           name: ${{ inputs.evidence-artifact }}
           path: ${{ runner.temp }}/evidence
@@ -236,13 +238,13 @@ jobs:
           persist-credentials: false
 
       - name: Download the packages
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        uses: $/.github/actions/download-artifact
         with:
           name: ${{ inputs.packages-artifact }}
           path: ${{ runner.temp }}/packages
 
       - name: Download the candidate
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        uses: $/.github/actions/download-artifact
         with:
           name: ${{ needs.candidate.outputs.artifact }}
           path: ${{ runner.temp }}/handoff
@@ -285,13 +287,13 @@ jobs:
           persist-credentials: false
 
       - name: Download the packages
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        uses: $/.github/actions/download-artifact
         with:
           name: ${{ inputs.packages-artifact }}
           path: ${{ runner.temp }}/packages
 
       - name: Download the candidate's SBOMs
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        uses: $/.github/actions/download-artifact
         with:
           name: ${{ needs.candidate.outputs.artifact }}
           path: ${{ runner.temp }}/handoff

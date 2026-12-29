@@ -84,8 +84,10 @@ jobs:
           gh auth setup-git --hostname github.com
           git fetch --no-tags --depth=1 origin "$BASE_SHA"
 
+      # WHY: $/ pins the shared download to the gate's SHA. Its isolated attempts keep partial reports out of coverage.
+      # https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#jobsjob_idstepsuses
       - name: Download this run's coverage reports
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        uses: $/.github/actions/download-artifact
         with:
           pattern: ${{ inputs.reports-pattern }}
           path: ${{ runner.temp }}/coverage

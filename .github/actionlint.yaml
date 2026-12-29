@@ -1,4 +1,4 @@
-# WHY: actionlint 1.7.12 predates three documented GitHub Actions features. Each
+# WHY: actionlint 1.7.12 predates these documented GitHub Actions features. Each
 # entry accepts exactly one of them without disabling the rule it belongs to:
 # - the GitHub-hosted runner label ubuntu-26.04 (declared as a known label; this
 #   config does not select or create a self-hosted runner),
@@ -27,3 +27,9 @@ paths:
       - 'property "workflow_(repository|sha)" is not defined in object type'
       - 'unexpected key "queue" for "concurrency" section'
       - 'reusable workflow call "\$/\.github/workflows/[^"]+" at "uses" is not following the format'
+      # WHY: GitHub requires the self reference without @ref to load the called workflow's
+      # own composite at its SHA. 1.7.12 requires a ref for this syntax. Match only this exact
+      # action and diagnostic until actionlint supports it. The workflow contract tests check its use.
+      # https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#jobsjob_idstepsuses
+      # https://github.com/rhysd/actionlint/blob/v1.7.12/rule_action.go#L344
+      - '^specifying action "\$/\.github/actions/download-artifact" in invalid format because ref is missing\.'

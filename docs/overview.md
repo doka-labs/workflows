@@ -547,7 +547,7 @@ flowchart LR
   accDescr: Changes run the self check; a signed tag on the merge commit publishes the release, and Dependabot proposes it to product repositories.
   change["change in doka-labs/workflows"] --> sc["self-check.yml on pull_request<br/>and push to main"]
   sc --> lint["Lint: workflow-lint.yml via $/"]
-  sc --> tests["Tool Tests: unit tests of tools/<br/>with the SDK of global.json"]
+  sc --> tests["Tool Tests: verify artifact download before checkout<br/>then run Python and Node tests"]
   lint & tests --> merge["merge to main<br/>with a dated CHANGELOG.md section"]
   merge --> tag["administrator: SSH-signed annotated tag<br/>v&lt;version&gt; on the merge commit, push"]
   tag --> rel["release.yml on the tag push"]

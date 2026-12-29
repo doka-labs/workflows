@@ -27,7 +27,7 @@ from tools.quality_dashboard import config as dashboard
 from tools.quality_dashboard import quality, reports
 from tools.release_lines import attestation, report_delivery
 from tools.release_lines import policy as policies
-from tools.release_lines.github import GitHubError
+from tools.release_lines.github import GitHubError, run_jobs
 
 # WHY: Preserve the existing bound on signed tree lookups, including the final full tree.
 # docs/workflows/pull-requests.md
@@ -76,23 +76,6 @@ def workflow_path(environment: dict) -> str:
         raise QualificationError("GITHUB_WORKFLOW_REF does not name a workflow of this repository.")
 
     return match[2]
-
-
-def run_jobs(api, repository: str, run_id: str, *, attempt: str | None = None) -> list[dict]:
-    """List jobs of a specific producer attempt or the latest gate jobs."""
-    route = f"attempts/{attempt}/jobs?" if attempt else "jobs?filter=latest&"
-    jobs = []
-    for page in range(1, 102):
-        response = api.request(f"repos/{repository}/actions/runs/{run_id}/{route}per_page=100&page={page}")
-        entries = response.get("jobs") if isinstance(response, dict) else None
-        if not isinstance(entries, list):
-            raise QualificationError("The job listing of this run is invalid.")
-
-        jobs.extend(entries)
-        if len(entries) < 100:
-            return jobs
-
-    raise QualificationError("The job listing of this run exceeded its page bound.")
 
 
 def require_gate_jobs(jobs: list[dict], names: list[str]) -> list[dict]:

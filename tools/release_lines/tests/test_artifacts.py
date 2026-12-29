@@ -3,6 +3,7 @@ import tempfile
 import unittest
 import zipfile
 from pathlib import Path
+from unittest import mock
 
 from tools.release_lines import artifacts
 from tools.release_lines.github import GitHubError
@@ -30,8 +31,9 @@ class Run:
         return self.identities[index] if self.identities else index
 
     def request(self, route, *arguments, **options):
-        return {"artifacts": [{"id": self.identity(index), "name": name, "expired": False}
-                              for index, (name, _) in enumerate(self.entries)]}
+        return {"total_count": len(self.entries), "artifacts": [
+            {"id": self.identity(index), "name": name, "expired": False}
+            for index, (name, _) in enumerate(self.entries)]}
 
     def fetch(self, repository, artifact):
         self.fetched.append(artifact["name"])
@@ -51,6 +53,90 @@ class DownloadTests(unittest.TestCase):
 
     def files(self):
         return sorted(path.relative_to(self.output).as_posix() for path in self.output.rglob("*") if path.is_file())
+
+    def test_inventory_accepts_the_exact_limit_and_rejects_the_next_artifact(self):
+        for count in (0, 999, 1000, 1001):
+            with self.subTest(count=count):
+                # Arrange
+                entries = [{"id": index, "name": f"results-{index}"} for index in range(count)]
+                api = mock.Mock()
+                api.request.side_effect = [{"total_count": count, "artifacts": entries[start:start + 100]}
+                                           for start in range(0, count + 1, 100)]
+
+                # Act
+                if count > 1000:
+                    with self.assertRaises(GitHubError):
+                        artifacts.listed(api, REPOSITORY, 7)
+                else:
+                    result = artifacts.listed(api, REPOSITORY, 7)
+
+                # Assert
+                if count <= 1000:
+                    self.assertEqual(entries, result)
+                    self.assertEqual(count // 100 + 1, api.request.call_count)
+                else:
+                    self.assertEqual(1, api.request.call_count)
+
+    def test_missing_repeated_or_expired_matrix_result_blocks_qualification(self):
+        # Arrange
+        # WHY: The Doka.Scim release has many runs of the same SQL Server test assembly.
+        # A partial response could otherwise silently change the totals of that assembly.
+        # https://github.com/doka-labs/Doka.Scim/actions/runs/52137833944
+        entry = {"id": 1, "name": "test-results-first", "expired": False}
+        for entries in ([entry], [entry, entry], [entry, {**entry, "id": 2, "expired": True}]):
+            with self.subTest(entries=entries):
+                api = mock.Mock()
+                api.request.return_value = {"total_count": 2, "artifacts": entries}
+                fetch = mock.Mock()
+
+                # Act
+                with self.assertRaises(GitHubError):
+                    artifacts.download(api, REPOSITORY, 7, "test-results-*", self.output, fetch=fetch)
+
+                # Assert
+                fetch.assert_not_called()
+                self.assertEqual([], self.files())
+
+    def test_interrupted_zip_after_http_success_retries_the_same_artifact(self):
+        # Arrange
+        # WHY: gh can print the success headers before copying the body fails.
+        # Only a successful exit makes the ZIP safe to pass to the extractor.
+        # https://github.com/cli/cli/blob/v2.106.1/pkg/cmd/api/api.go#L514
+        body = archive({"test.trx": b"result"})
+        response = b"HTTP/2 200\r\n\r\n" + body
+        interrupted = mock.Mock(returncode=1, stdout=response[:-1])
+        complete = mock.Mock(returncode=0, stdout=response)
+
+        # Act
+        with mock.patch("subprocess.run", side_effect=[interrupted, complete]) as requests, \
+                mock.patch("tools.release_lines.github.time.sleep"):
+            result = artifacts.content(REPOSITORY, {"id": 42})
+
+        # Assert
+        self.assertEqual(body, result)
+        self.assertEqual([f"repos/{REPOSITORY}/actions/artifacts/42/zip"] * 2,
+                         [call.args[0][-1] for call in requests.call_args_list])
+
+    def test_connection_reset_retries_only_the_last_zip(self):
+        # Arrange
+        entries = [(f"test-results-{index}", None) for index in range(67)]
+        api = Run(entries)
+        body = archive({"test.trx": b"\x00\xff\r\n"})
+        success = mock.Mock(returncode=0, stdout=b"HTTP/2 200\n\n" + body)
+        reset = mock.Mock(returncode=1, stdout=b"")
+
+        # Act
+        with mock.patch("subprocess.run", side_effect=[success] * 66 + [reset, success]) as requests, \
+                mock.patch("tools.release_lines.github.time.sleep") as sleep:
+            names = artifacts.download(api, REPOSITORY, 7, "test-results-*", self.output)
+
+        # Assert
+        self.assertEqual(67, len(names))
+        routes = [call.args[0][-1] for call in requests.call_args_list]
+        self.assertEqual([f"repos/{REPOSITORY}/actions/artifacts/{i}/zip" for i in [*range(67), 66]], routes)
+        self.assertIn("Accept: application/vnd.github+json", requests.call_args.args[0])
+        self.assertEqual(b"\x00\xff\r\n", (self.output / names[-1] / "test.trx").read_bytes())
+        sleep.assert_called_once_with(1)
 
     def test_one_matching_artifact_is_extracted_into_a_directory_of_its_name(self):
         # Arrange
@@ -147,4 +233,4 @@ class DownloadTests(unittest.TestCase):
             artifacts.download(self.run_api, REPOSITORY, 7, "*", self.output, fetch=self.run_api.fetch)
 
         # Assert
-        self.assertEqual("The artifact list of the run has no artifacts field.", str(raised.exception))
+        self.assertEqual("Workflow artifacts listing is inconsistent.", str(raised.exception))

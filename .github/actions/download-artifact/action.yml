@@ -1,0 +1,81 @@
+name: Download run artifacts
+description: Download a named artifact or a matching set from this run, retrying once in isolation.
+
+# WHY: Product repositories pin our reusable workflows. Inside those workflows, $/ resolves
+# this action at the workflow's own repository and SHA without a checkout or a separate ref.
+# A ./ path would depend on the caller's workspace. The linked cross-repository job logs
+# the same SHA for the reusable workflow and its composite action.
+# https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#jobsjob_idstepsuses
+# https://github.com/coreruleset/template-plugin/actions/runs/47382519856/job/145214183175
+
+inputs:
+  name:
+    description: Exact artifact name when downloading one artifact.
+    required: false
+  pattern:
+    description: Artifact name pattern when downloading a set.
+    required: false
+  path:
+    description: New destination directory below the runner temporary directory.
+    required: true
+
+runs:
+  using: composite
+  steps:
+    # WHY: An empty selector would download every artifact of the run. Never merge
+    # reports or candidate files with the contents of an existing directory.
+    # https://github.com/actions/download-artifact/blob/9000827ccba6bdab643e8b6fd33ac0654aef8333/src/download-artifact.ts
+    - name: Require one selector and a fresh destination
+      shell: bash
+      env:
+        NAME: ${{ inputs.name }}
+        PATTERN: ${{ inputs.pattern }}
+        DESTINATION: ${{ inputs.path }}
+      run: |
+        if [[ -z "${NAME//[[:space:]]/}" && -z "${PATTERN//[[:space:]]/}" || -n "$NAME" && -n "$PATTERN" ]]; then
+          echo "::error::Specify either an artifact name or a pattern."
+          exit 1
+        fi
+        for path in "$DESTINATION" "$DESTINATION.first" "$DESTINATION.retry"; do
+          if [[ -e "$path" || -L "$path" ]]; then
+            echo "::error::Artifact destination already exists."
+            exit 1
+          fi
+        done
+
+    # WHY: Doka.Scim lost the connection to GetSignedArtifactURL after 65 of 66 reports.
+    # Retry the transfer once to recover from a reset without repeating the producer jobs.
+    # A pattern repeats the whole selection. Separate directories keep partial files from
+    # the first attempt out of the result even if the second selection differs.
+    # https://github.com/doka-labs/Doka.Scim/actions/runs/52329988864/job/161892736046
+    # https://github.com/actions/download-artifact/blob/9000827ccba6bdab643e8b6fd33ac0654aef8333/src/download-artifact.ts
+
+    # WHY: outcome retains the first failure despite continue-on-error. Only the first
+    # attempt may fail without stopping the job. The implicit success() on the final
+    # step prevents handing off either directory after a failed retry.
+    # https://docs.github.com/en/actions/reference/workflows-and-actions/contexts#steps-context
+    # https://docs.github.com/en/actions/reference/workflows-and-actions/expressions#status-check-functions
+    # https://github.com/actions/runner/blob/main/src/Runner.Worker/Handlers/CompositeActionHandler.cs
+    - name: Download from this run
+      id: download
+      continue-on-error: true
+      uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      with:
+        name: ${{ inputs.name }}
+        pattern: ${{ inputs.pattern }}
+        path: ${{ inputs.path }}.first
+
+    - name: Retry in a separate directory
+      if: steps.download.outcome == 'failure'
+      uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      with:
+        name: ${{ inputs.name }}
+        pattern: ${{ inputs.pattern }}
+        path: ${{ inputs.path }}.retry
+
+    - name: Hand off only the successful download
+      shell: bash
+      env:
+        DESTINATION: ${{ inputs.path }}
+        SUFFIX: ${{ steps.download.outcome == 'success' && 'first' || 'retry' }}
+      run: mv -- "$DESTINATION.$SUFFIX" "$DESTINATION"

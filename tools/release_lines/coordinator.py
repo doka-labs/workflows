@@ -16,12 +16,13 @@ import subprocess
 import tempfile
 import threading
 import time
+from collections.abc import Callable
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any
 from urllib.parse import quote
 
 from tools.release_lines import policy as policies
-from tools.release_lines.github import GitHubError, failure_observation
+from tools.release_lines.github import GitHubError, failure_observation, run_jobs
 
 SHA = re.compile(r"[0-9a-f]{40}\Z")
 # WHY: The correlation format and bounds of SafeMigrations' coordinator.
@@ -154,36 +155,7 @@ def require_coordinator_identity(authority: dict, environment: dict) -> None:
 
 def verify_jobs(api, repository: str, run_id: int, required: list[str], *, deadline: float | None = None) -> None:
     """Require every declared job to be present and successful and no job to fail, cancel or time out."""
-    jobs, seen, total = [], set(), None
-    # WHY: filter=latest lists the jobs of the latest attempt, so a successful re-run counts and an earlier failed
-    # attempt does not; per_page is at most 100. The page and total bounds are SafeMigrations'.
-    # https://docs.github.com/en/rest/actions/workflow-jobs#list-jobs-for-a-workflow-run
-    for page in range(1, 102):
-        route = f"repos/{repository}/actions/runs/{run_id}/jobs?filter=latest&per_page=100&page={page}"
-        response = api.request(route, deadline=deadline)
-        entries = response.get("jobs") if isinstance(response, dict) else None
-        count = response.get("total_count") if isinstance(response, dict) else None
-        if (type(count) is not int or not 0 < count <= 10000 or not isinstance(entries, list) or len(entries) > 100
-                or (total is not None and total != count)):
-            raise GitHubError("Job listing of the dispatched run is incomplete.", code="jobs_invalid")
-
-        total = count
-        for job in entries:
-            identity = job.get("id") if isinstance(job, dict) else None
-            if type(identity) is not int or identity in seen or not isinstance(job.get("name"), str):
-                raise GitHubError("Job listing of the dispatched run repeats or lacks a job.", code="jobs_invalid")
-
-            seen.add(identity)
-            jobs.append(job)
-
-        # WHY: A full page can coincide with a stale total; only a short page ends the listing.
-        if len(entries) < 100:
-            if len(jobs) != total:
-                raise GitHubError("Job listing ended before the reported total.", code="jobs_invalid")
-
-            break
-    else:
-        raise GitHubError("Job listing exceeded its page bound.", code="jobs_invalid")
+    jobs = run_jobs(api, repository, run_id, deadline=deadline)
 
     # WHY: A skipped job is accepted unless it is required, so optional jobs of a workload may be skipped by their
     # own conditions; failed, cancelled and timed-out jobs are never accepted.

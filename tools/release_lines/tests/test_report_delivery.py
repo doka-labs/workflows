@@ -72,15 +72,17 @@ class DeliveryTests(unittest.TestCase):
 
     def test_attempt_job_listing_follows_pagination_without_latest_filter(self):
         # Arrange
-        self.api.request.side_effect = [{"jobs": [{}] * 100}, {"jobs": [self.job]}]
-        prefix = "repos/doka-labs/Example/actions/runs/42/attempts/2/jobs?per_page=100&page="
+        first = [{"id": number, "name": "tests"} for number in range(1, 26)]
+        producer = {**self.job, "id": 26, "name": "reports"}
+        self.api.request.side_effect = [{"total_count": 26, "jobs": first}, {"total_count": 26, "jobs": [producer]}]
+        prefix = "repos/doka-labs/Example/actions/runs/42/attempts/2/jobs?per_page=25&page="
 
         # Act
         jobs = qualification.run_jobs(self.api, "doka-labs/Example", "42", attempt="2")
 
         # Assert
         self.assertEqual([mock.call(prefix + "1"), mock.call(prefix + "2")], self.api.request.call_args_list)
-        self.assertEqual(self.job, jobs[-1])
+        self.assertEqual(producer, jobs[-1])
 
     def test_invalid_upload_identity_never_downloads(self):
         for change in ({"id": 124}, {"name": "quality-reports-v1.2.4-2-87"}, {"name": "quality-reports-v1.2.3-1-87"},
@@ -202,8 +204,10 @@ class QualificationReportTests(BindingTestCase):
         origin = {"head_sha": environment["GITHUB_SHA"], "id": 100001}
         api = mock.Mock()
         api.request.side_effect = [
-            {"jobs": [{"check_run_url": "https://api.github.com/repos/doka-labs/Example/check-runs/87",
-                       "run_id": 100001, "head_sha": environment["GITHUB_SHA"], "conclusion": "success"}]},
+            {"total_count": 1, "jobs": [
+                {"id": 1, "name": "reports", "run_id": 100001, "head_sha": environment["GITHUB_SHA"],
+                 "check_run_url": "https://api.github.com/repos/doka-labs/Example/check-runs/87",
+                 "conclusion": "success"}]},
             {"id": 123, "workflow_run": origin, "expired": False, "name": f"quality-reports-v{VERSION}-1-87",
              "digest": "sha256:" + digest, "size_in_bytes": len(data)},
         ]
@@ -215,8 +219,7 @@ class QualificationReportTests(BindingTestCase):
                 mock.patch.object(qualification, "test_projects", return_value={}), \
                 mock.patch.object(qualification, "require_package_validation", return_value=[]), \
                 mock.patch.object(qualification, "check_regression", return_value=REGRESSION), \
-                mock.patch.object(artifacts, "subprocess") as transport:
-            transport.run.return_value = mock.Mock(stdout=data, returncode=0)
+                mock.patch.object(artifacts.GitHub, "request", return_value=data) as transport:
 
             # Act
             result = qualification.qualify(api, environment, self.root, version=VERSION, qualification_only=False,
@@ -224,6 +227,7 @@ class QualificationReportTests(BindingTestCase):
                                            coverage_path=path)
 
         # Assert
+        transport.assert_called_once_with("repos/doka-labs/Example/actions/artifacts/123/zip", binary=True, timeout=600)
         predicate = json.loads((output / "qualification.json").read_bytes())
         self.assertTrue(result["evidence"])
         self.assertEqual(producer, predicate["reportProducer"])
