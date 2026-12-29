@@ -78,12 +78,10 @@ comparison contains none of the listed packages. Use a valid package name
 and a single literal version, never a range or wildcard. The check compares
 the version as written, so `1.0` does not approve `1.0.0`.
 
-A repository keeps the default list and adds its own reviewed packages:
+A repository keeps the default list and adds its own reviewed packages
+by adding this input to the guarded caller below:
 
 ```yaml
-jobs:
-  dependency-review:
-    uses: doka-labs/workflows/.github/workflows/dependency-review.yml@<commit-sha> # v<version>
     with:
       # Reviewed: MIT; two source files are under MPL-2.0. Used only in a test container.
       additional-license-exceptions: pkg:pypi/lark@1.3.1
@@ -96,19 +94,28 @@ name: Dependency Review
 
 on:
   pull_request:
+    types: [opened, reopened, synchronize, ready_for_review, converted_to_draft]
 
 permissions:
   contents: read
 
+# WHY: Without a PR number, use the merge ref so unrelated reviews do not
+# share an empty suffix and cancel one another.
+# https://docs.github.com/en/actions/reference/workflows-and-actions/contexts#github-context
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number }}
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
 
 jobs:
   dependency-review:
+    # WHY: Skip only known drafts. Missing event data must not silently waive review.
+    # Ready starts a fresh review even without a push.
+    # https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#pull_request
+    if: github.event.pull_request.draft != true
     uses: doka-labs/workflows/.github/workflows/dependency-review.yml@<commit-sha> # v<version>
 ```
 
 The check reported to GitHub is named `<caller job> / Review`, for example
 `dependency-review / Review`. Required status checks in branch rulesets must
-use that name.
+use that name. Adopt both [draft guards](pull-requests.md#draft-pull-requests)
+together and keep the check inside the reusable workflow unconditional.

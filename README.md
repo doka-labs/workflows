@@ -21,6 +21,9 @@ jobs:
     uses: doka-labs/workflows/.github/workflows/dependency-review.yml@<commit-sha> # v<version>
 ```
 
+For draft pull requests, migrate [both product callers](docs/guides/adopt-the-workflows.md#deferring-product-ci-for-drafts)
+before pinning v0.16.0. The pin alone cannot start checks on Ready for review.
+
 ## Documentation
 
 [docs/README.md](docs/README.md) lists every document: the guides for

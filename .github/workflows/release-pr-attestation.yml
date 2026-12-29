@@ -1,6 +1,6 @@
 name: Release PR Attestation
 
-# Last job of a repository's pull request CI. When the policy's protected-check
+# Last job of a repository's non-draft pull request CI. When the policy's protected-check
 # gate jobs of this run succeeded, it attests the tested merge tree, so a
 # release of a commit with that tree can rely on this run without re-running
 # its tests and without an artifact that expires.
@@ -78,6 +78,9 @@ jobs:
           path: .workflows
           persist-credentials: false
 
+      # WHY: Reject a misconfigured draft caller during preparation. Skipping the signing job
+      # here could report success without a qualification. The caller owns runner selection.
+      # https://docs.github.com/en/actions/how-tos/write-workflows/choose-when-workflows-run/control-jobs-with-conditions
       - name: Require the gate jobs and prepare the attestation
         id: prepare
         working-directory: .workflows

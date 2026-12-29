@@ -110,6 +110,70 @@ jobs:
       solution: Doka.Example.slnx
 ```
 
+## Draft pull requests
+
+The product repository owns the [pull request events](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#pull_request)
+and job conditions in **both** CI and [Dependency Review](repository-checks.md).
+Changing the reusable workflow pin alone cannot defer either workflow.
+The draft transitions below assume GitHub supplies the PR's draft flag.
+
+| Event | Product CI and Dependency Review |
+|---|---|
+| Open, reopen or push to a draft | Skip the calls before allocating runners. GitHub may still show skipped jobs. |
+| Open or reopen ready, push while ready, or mark ready without pushing | Run both workflows. Compute scope from the entire current merge diff, including any reversions. |
+| Convert to draft | Request cancellation of the previous run in each workflow and skip the new calls. |
+| Scheduled or manual CI, or a configured push to main | Full CI, no PR attestation. Dependency Review listens only to pull requests. |
+
+Keep author assignment on `opened` and `reopened` even for drafts. Independent
+checks such as CodeQL retain their own triggers. On ready runs, guard each
+independent CI root and the gate with the same [YAML anchor](https://docs.github.com/en/actions/reference/workflows-and-actions/reusing-workflow-configurations#yaml-anchors-and-aliases).
+Matrix jobs already depend on scope through [needs](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#jobsjob_idneeds).
+Audit jobs using `always()` separately. Never interpret a missing scope as a
+partial check. Informational conformance stays outside the gate.
+
+### Missing pull request data
+
+GitHub documents [empty payloads for fork pull requests](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#pull_request).
+With a [missing property](https://docs.github.com/en/actions/reference/workflows-and-actions/contexts),
+the [comparison](https://docs.github.com/en/actions/reference/workflows-and-actions/expressions#operators)
+`draft != true` allows jobs to start. This is deliberate. Skipping an unknown
+PR could suppress required checks. A fork draft can therefore consume runners,
+and jobs needing the base SHA can fail. The same condition keeps scheduled
+and manual CI enabled. CI groups PR runs by their [merge ref](https://docs.github.com/en/actions/reference/workflows-and-actions/contexts#github-context)
+(`refs/pull/<number>/merge`). Dependency Review uses that ref when the PR
+number is absent. This separates PRs but cannot supply missing event data
+or grant signing permissions.
+
+### Rapid transitions and cancellation
+
+Use the UI or a user-authenticated CLI for transitions. Do not rely on
+[GITHUB_TOKEN triggering another workflow](https://docs.github.com/en/actions/concepts/security/github_token#when-github_token-triggers-workflow-runs).
+Resolve merge conflicts before expecting pull request runs. Keep the same
+[concurrency group](https://docs.github.com/en/actions/how-tos/write-workflows/choose-when-workflows-run/control-workflow-concurrency)
+across transitions of one PR within each workflow. The CI example gives
+each push, scheduled run and manual run its own group using [github.run_id](https://docs.github.com/en/actions/reference/workflows-and-actions/contexts#github-context).
+Successive merges to `main` therefore preserve both running and pending checks.
+
+GitHub orders runs by when they start waiting for the group. Dispatch
+order can differ. During a quick return
+to ready, a delayed draft run could cancel the ready run in either workflow.
+After both groups settle, check both runs against the current head and base.
+If a current ready run was cancelled, [re-run that ready event](https://docs.github.com/en/actions/how-tos/manage-workflow-runs/re-run-workflows-and-jobs).
+If the tested revision has changed, trigger fresh PR checks instead.
+[Cancellation](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-cancellation)
+can race a completed signature. It cannot revoke one.
+
+### PR attestation
+
+Since v0.16.0, preparing a PR attestation requires the JSON boolean `false`
+in `pull_request.draft` of the [triggering event](https://docs.github.com/en/actions/reference/workflows-and-actions/contexts#github-context).
+A missing field, `null`, `0`, `"false"` or a draft fails preparation even with
+green gates. A [re-run](https://docs.github.com/en/actions/how-tos/manage-workflow-runs/re-run-workflows-and-jobs)
+uses the original event. Re-running an earlier ready run can consume runners
+while the PR is a draft. Re-running a draft cannot qualify it after marking
+it ready. Existing signed trees remain subject to the same release checks.
+See the [migration and merge checks](../guides/adopt-the-workflows.md#deferring-product-ci-for-drafts).
+
 ## Documentation-only changes
 
 `change-scope.yml` classifies a pull request by `git diff` between its base
@@ -186,7 +250,7 @@ also run the full checks.
 ```
 
 A required check whose workflow is skipped by a path filter stays pending and
-blocks the pull request, so the CI workflow always starts. In this example
+blocks the pull request, so filter jobs inside the workflow. In this example
 the gate allows only the jobs in `skippable` to skip a `docs` change.
 Checks of the documents themselves, such as the decision records or the
 architecture document, stay out of `skippable`.
@@ -194,8 +258,12 @@ architecture document, stay out of `skippable`.
 ```yaml
 name: CI
 
+# WHY: Marking ready needs a run without a push. Returning to draft must
+# enter the same concurrency group to request cancellation.
+# https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#pull_request
 on:
   pull_request:
+    types: [opened, reopened, synchronize, ready_for_review, converted_to_draft]
   push:
     branches:
       - main
@@ -203,9 +271,31 @@ on:
 permissions:
   contents: read
 
+# WHY: The merge ref stays stable across draft transitions. Other runs need
+# separate groups because even a pending run on main can be replaced.
+# https://docs.github.com/en/actions/reference/workflows-and-actions/contexts#github-context
+# https://docs.github.com/en/actions/how-tos/write-workflows/choose-when-workflows-run/control-workflow-concurrency
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: true
+
 jobs:
   scope:
+    # WHY: Skip only known drafts. The gate must still evaluate failed dependencies
+    # on ready runs, so override implicit success() without keeping cancelled runs alive.
+    # https://docs.github.com/en/actions/reference/workflows-and-actions/expressions#status-check-functions
+    if: &run-ci ${{ !cancelled() && github.event.pull_request.draft != true }}
     uses: doka-labs/workflows/.github/workflows/change-scope.yml@<commit-sha> # v<version>
+
+  decision-records:
+    if: *run-ci
+    uses: doka-labs/workflows/.github/workflows/decision-records.yml@<commit-sha> # v<version>
+
+  architecture-document:
+    if: *run-ci
+    uses: doka-labs/workflows/.github/workflows/architecture-document.yml@<commit-sha> # v<version>
+    with:
+      solution: Doka.Example.slnx
 
   style:
     needs: scope
@@ -236,8 +326,8 @@ jobs:
       packages-artifact: packages
 
   required:
-    needs: [scope, style, build, packages]
-    if: always()
+    needs: [scope, decision-records, architecture-document, style, build, packages]
+    if: *run-ci
     uses: doka-labs/workflows/.github/workflows/required-gate.yml@<commit-sha> # v<version>
     with:
       results: ${{ toJSON(needs) }}
@@ -246,8 +336,9 @@ jobs:
 
   attest:
     needs: required
-    # WHY: Without always(), the jobs skipped for a docs change would skip this job too.
-    if: always() && github.event_name == 'pull_request' && needs.required.result == 'success'
+    # WHY: Allow scoped skips upstream, but never sign a skipped gate or a cancelled run.
+    # https://docs.github.com/en/actions/reference/workflows-and-actions/contexts#needs-context
+    if: ${{ !cancelled() && github.event_name == 'pull_request' && needs.required.result == 'success' }}
     permissions:
       contents: read
       actions: read
@@ -257,7 +348,7 @@ jobs:
 ```
 
 The required check is then `required / Required`. `release-pr-attestation.yml`
-runs after the gate on every pull request. It recomputes the scope and
+runs after a successful gate on a ready pull request. It recomputes the scope and
 attests the tested merge tree and its base tree. It signs
 [v1](../predicates/pr-qualification-v1.md) for `docs` and `full`, and
 [v2](../predicates/pr-qualification-v2.md) only for `reduced`.
@@ -345,7 +436,7 @@ The whole pull request determines the result. Documentation alone stays
 `reduced`. Any other path forces `full`, including either side of a rename.
 A policy or workflow change always requires `full`.
 
-Keep `scope`, `style`, `build`, `packages` and `attest` from the example above.
+Keep the other jobs and the `run-ci` anchor in the same CI file as above.
 Add the two [local reusable workflows](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#jobsjob_iduses)
 and replace `required`.
 
@@ -361,8 +452,8 @@ and replace `required`.
     uses: $/.github/workflows/conformance.yml
 
   required:
-    needs: [scope, style, build, packages, python]
-    if: always()
+    needs: [scope, decision-records, architecture-document, style, build, packages, python]
+    if: *run-ci
     uses: doka-labs/workflows/.github/workflows/required-gate.yml@<commit-sha> # v<version>
     with:
       results: ${{ toJSON(needs) }}

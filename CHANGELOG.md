@@ -13,6 +13,20 @@ entries stay under Unreleased.
 
 ## [Unreleased]
 
+## [0.16.0] - 2026-12-29
+
+### Changed
+
+- PR qualification now requires an explicit JSON `false` for
+  `pull_request.draft` in the triggering event. Drafts and missing or
+  malformed flags fail before any signing inputs are written. Existing
+  v1 and v2 attestations and release verification remain unchanged.
+- The [product CI examples](docs/workflows/pull-requests.md#draft-pull-requests)
+  defer CI and Dependency Review until ready, including transitions without
+  a push. Converting back to draft requests cancellation. [Migrate both
+  callers](docs/guides/adopt-the-workflows.md#deferring-product-ci-for-drafts)
+  on the existing pin before upgrading to v0.16.0.
+
 ## [0.15.1] - 2026-12-29
 
 ### Fixed

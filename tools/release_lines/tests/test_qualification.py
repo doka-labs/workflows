@@ -882,7 +882,8 @@ class PrPredicateScopeTests(unittest.TestCase):
                   "qualification": {"gates": [{"name": "ci / Required", "kind": "protected-check", "workflow": CI}]}}
         env = {"GITHUB_EVENT_NAME": "pull_request", "GITHUB_SHA": merge, "GITHUB_REPOSITORY": "doka-labs/Example",
                "GITHUB_WORKFLOW_REF": f"doka-labs/Example/{CI}@refs/pull/7/merge", "GITHUB_RUN_ID": "5"}
-        event = {"pull_request": {"number": 7, "base": {"ref": "main", "sha": base}, "head": {"sha": merge}}}
+        event = {"pull_request": {"number": 7, "draft": False, "base": {"ref": "main", "sha": base},
+                                  "head": {"sha": merge}}}
         jobs = [{"name": "ci / Required", "status": "completed", "conclusion": "success"}]
 
         # Act

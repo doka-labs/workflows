@@ -19,7 +19,97 @@ def command_step(parts, command):
     return next(part for part in parts if command in part)
 
 
+def caller_example(document, name):
+    return document.split(f"```yaml\nname: {name}\n", 1)[1].split("```", 1)[0]
+
+
 class WorkflowExecutionContractTests(unittest.TestCase):
+    def test_both_product_callers_defer_drafts_and_restart_on_ready(self):
+        # WHY: Skipping a job can satisfy a required check. Both callers must subscribe to
+        # ready without a push and guard the call before the reusable job gets its name.
+        # https://docs.github.com/en/pull-requests/how-tos/merge-and-close-pull-requests/troubleshooting-required-status-checks
+        # https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#pull_request
+        # Arrange
+        docs = ROOT / "docs" / "workflows"
+        events = "types: [opened, reopened, synchronize, ready_for_review, converted_to_draft]"
+        review_group = "${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}"
+
+        # Act
+        pull = (docs / "pull-requests.md").read_text(encoding="utf-8")
+        checks = (docs / "repository-checks.md").read_text(encoding="utf-8")
+        ci = caller_example(pull, "CI")
+        review = caller_example(checks, "Dependency Review")
+        reduced = pull.split("## Reduced checks", 1)[1].split("```yaml\n", 1)[1].split("```", 1)[0]
+
+        # Assert
+        for caller in (ci, review):
+            self.assertIn(f"on:\n  pull_request:\n    {events}\n", caller)
+
+        self.assertIn(f"concurrency:\n  group: {review_group}\n  cancel-in-progress: true\n", review)
+        self.assertIn("    if: github.event.pull_request.draft != true\n"
+                      "    uses: doka-labs/workflows/.github/workflows/dependency-review.yml@", review)
+        self.assertIn("    if: &run-ci ${{ !cancelled() && github.event.pull_request.draft != true }}\n"
+                      "    uses: doka-labs/workflows/.github/workflows/change-scope.yml@", ci)
+
+        for job in ("decision-records", "architecture-document"):
+            self.assertIn(f"  {job}:\n    if: *run-ci\n", ci)
+
+        # WHY: A skipped scope protects downstream jobs only while they depend on it.
+        # An always() override could start even the advisory conformance run in a draft.
+        # https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#jobsjob_idneeds
+        for job, needs in (("style", "scope"), ("build", "scope"), ("packages", "[scope, build]")):
+            self.assertIn(f"  {job}:\n    needs: {needs}\n    if: needs.scope.outputs.scope == 'full'\n", ci)
+
+        for job in ("python", "conformance"):
+            self.assertIn(f"  {job}:\n    needs: scope\n"
+                          "    if: needs.scope.outputs.scope == 'reduced' || needs.scope.outputs.scope == 'full'\n",
+                          reduced)
+
+        # WHY: A plain draft comparison leaves implicit success() in place after a failed dependency.
+        # https://docs.github.com/en/actions/reference/workflows-and-actions/expressions#status-check-functions
+        for example, extra in ((ci, ""), (reduced, ", python")):
+            self.assertIn("  required:\n    needs: [scope, decision-records, architecture-document, "
+                          f"style, build, packages{extra}]\n    if: *run-ci\n", example)
+
+        self.assertIn("  attest:\n    needs: required\n", ci)
+        self.assertIn("    if: ${{ !cancelled() && github.event_name == 'pull_request' "
+                      "&& needs.required.result == 'success' }}\n", ci)
+
+    def test_ci_shares_a_concurrency_group_only_across_runs_of_the_same_pull_request(self):
+        # WHY: Two pushes to main share a ref. Even with cancellation disabled, a third
+        # push can replace the pending run. Only PR transitions need a shared group.
+        # https://docs.github.com/en/actions/how-tos/write-workflows/choose-when-workflows-run/control-workflow-concurrency
+        # https://docs.github.com/en/actions/reference/workflows-and-actions/contexts#github-context
+        # Arrange
+        path = ROOT / "docs" / "workflows" / "pull-requests.md"
+        group = "${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}"
+
+        # Act
+        ci = caller_example(path.read_text(encoding="utf-8"), "CI")
+
+        # Assert
+        self.assertIn("  push:\n    branches:\n      - main\n", ci)
+        self.assertIn(f"concurrency:\n  group: {group}\n  cancel-in-progress: true\n", ci)
+
+    def test_reusable_required_checks_have_no_job_condition(self):
+        # WHY: Skipping inside a called workflow can satisfy the full required name.
+        # The caller owns the draft condition. Step conditions do not skip the job.
+        # https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/managing-rulesets/troubleshooting-rules
+        # https://docs.github.com/en/pull-requests/how-tos/merge-and-close-pull-requests/troubleshooting-required-status-checks
+        for workflow, job, name in (("required-gate", "required", "Required"),
+                                    ("dependency-review", "review", "Review")):
+            with self.subTest(workflow=workflow):
+                # Arrange
+                path = WORKFLOWS / f"{workflow}.yml"
+
+                # Act
+                jobs = path.read_text(encoding="utf-8").split("\njobs:\n", 1)[1]
+                body = re.split(r"^  \S", jobs.split(f"  {job}:\n", 1)[1], maxsplit=1, flags=re.MULTILINE)[0]
+
+                # Assert
+                self.assertIn(f"    name: {name}\n", body)
+                self.assertNotRegex(body, r"""(?m)^    ['"]?if['"]?\s*:""")
+
     def test_all_run_downloads_use_the_same_retry_at_the_workflow_commit(self):
         # Arrange
         # WHY: In a reusable workflow $/ resolves against the called repository at its SHA.

@@ -101,7 +101,15 @@ def pr_predicate(api, policy: dict, environment: dict, event: dict, root: Path) 
     if environment.get("GITHUB_EVENT_NAME") != "pull_request":
         raise QualificationError("A pull request qualification is created only for pull_request runs.")
 
-    pull = event.get("pull_request", {})
+    # WHY: Only the triggering event describes the run we are about to sign. A later transition
+    # to ready must never qualify a draft run, even on the same SHA. Require the JSON boolean
+    # explicitly because Python also considers numeric zero equal to False.
+    # https://docs.github.com/en/actions/reference/workflows-and-actions/contexts#github-context
+    # https://docs.python.org/3/library/stdtypes.html#boolean-type-bool
+    pull = event.get("pull_request") if isinstance(event, dict) else None
+    if not isinstance(pull, dict) or pull.get("draft") is not False:
+        raise QualificationError("PR qualification requires pull_request.draft to be explicitly false.")
+
     merge = environment.get("GITHUB_SHA", "")
     # WHY: For pull_request, GITHUB_SHA is "the SHA of the merge commit on the merge branch"; its tree is what
     # the run tested.
