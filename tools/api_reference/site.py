@@ -5,8 +5,8 @@ Explanation), each a table whose first column links the document. Every Markdown
 links between documents resolve even when a document is not listed; only listed documents appear in the
 navigation.
 
-The site is built in .docfx/ of the checkout: docfx.json, toc.yml, the README as index.md, and a copy of docs/ whose
-links the site can show (see links.py). Nothing else of the checkout changes.
+The site is built in .docfx/ of the checkout: docfx.json, toc.yml, the README as index.md, a copy of docs/ whose
+links the site can show (see links.py), and the styles of template/. Nothing else of the checkout changes.
 
 Decision records under docs/decisions appear below the Explanation row that links decisions/README.md: first the
 index that madr-check writes, then one entry per record from its index.json.
@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import json
 import re
+import shutil
 import subprocess
 from pathlib import Path, PurePosixPath
 
@@ -30,6 +31,7 @@ TABLE_RULE = re.compile(r"^\|\s*:?-{3,}:?\s*\|\s*:?-{3,}:?\s*\|\s*$")
 # WHY: The site is built from copies in one directory of its own, so the checkout keeps its relative links for
 # madr-check and as-built, and no generated file can collide with a file of the repository.
 STAGE = ".docfx"
+TEMPLATE = Path(__file__).resolve().parent / "template"
 # WHY: Both values become part of every GitHub link of the site; anything but owner/name and a release tag would
 # build links to somewhere else.
 # WHY: An MSBuild configuration name as dotnet pack --configuration takes it; anything else could inject properties.
@@ -255,6 +257,8 @@ def write(root: Path, title: str, repository: str, tag: str, *, configuration: s
     require(not stage.exists(), f"{STAGE} already exists in the repository; the site generates it.")
 
     stage_documents(root, stage, repository, tag)
+    shutil.copytree(TEMPLATE, stage / TEMPLATE.name)
+
     # WHY: DocFX resolves every relative path of docfx.json from its own directory; the projects lie in the checkout
     # one level above the stage. https://dotnet.github.io/docfx/reference/docfx-json-reference.html
     config = {
@@ -265,7 +269,11 @@ def write(root: Path, title: str, repository: str, tag: str, *, configuration: s
             "output": "_site",
             # WHY: Mermaid diagrams render only in the modern template.
             # https://dotnet.github.io/docfx/docs/markdown.html#mermaid-diagrams
-            "template": ["default", "modern"],
+
+            # WHY: Apply our template last so its menu styles replace modern's empty public/main.css.
+            # https://dotnet.github.io/docfx/docs/template.html#custom-template
+            # https://github.com/dotnet/docfx/blob/313077c44426d596596696a799f0d672bf347920/templates/modern/public/main.css
+            "template": ["default", "modern", TEMPLATE.name],
             "globalMetadata": {"_appTitle": title, "_enableSearch": True},
         },
     }

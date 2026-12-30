@@ -284,10 +284,14 @@ packable project under `src/` whose MSBuild-evaluated `PackageId` is the package
 ID. Selection, restore and DocFX use the tag's version and the
 `pack-configuration` that built the packages, `Release` by default.
 The tool writes the site sources into `.docfx/` of the checkout: `docfx.json`,
-`toc.yml`, `README.md` as `index.md`, and a copy of `docs/`; a repository that
-has `.docfx/` fails, and nothing else of the checkout changes. DocFX builds
-with warnings as errors, so a missing XML comment or a broken link fails the
-run.
+`toc.yml`, `README.md` as `index.md`, a copy of `docs/` and the shared styles;
+a repository that has `.docfx/` fails, and nothing else of the checkout
+changes. DocFX builds with warnings as errors, so a missing XML comment or a
+broken link fails the run.
+
+The styles make long navigation menus as wide as their titles and scroll them
+inside the window, so every document stays reachable. A published site gets
+them with the next release that pins v0.16.0 or later.
 
 ### Quality dashboard
 

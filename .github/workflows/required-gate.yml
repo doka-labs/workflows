@@ -1,8 +1,10 @@
 name: Required Gate
 
 # The aggregate check a branch ruleset requires. Every needed job must succeed
-# unless its skip is allowed for the current scope. Call with `if: always()`
-# so the gate reports failed or skipped dependencies too.
+# unless its skip is allowed for the current scope.
+# WHY: Combine !cancelled() with the caller's draft guard so implicit success()
+# cannot skip this check after a failed dependency. See docs/workflows/pull-requests.md.
+# https://docs.github.com/en/actions/reference/workflows-and-actions/expressions#status-check-functions
 
 on:
   workflow_call:

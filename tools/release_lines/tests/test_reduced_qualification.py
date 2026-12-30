@@ -1,6 +1,8 @@
 """PR attestations, protected gates and the release predicate across real Git trees."""
 
+import contextlib
 import hashlib
+import io
 import json
 import os
 import tempfile
@@ -63,14 +65,18 @@ class ReducedQualificationTests(unittest.TestCase):
         self.addCleanup(output.cleanup)
         self.output = Path(output.name)
 
-    def attest(self, root, base, head, run):
-        event = {"pull_request": {"number": run, "base": {"ref": "main", "sha": base}, "head": {"sha": head}}}
+    def prepare(self, root, base, head, run, fields):
+        event = {"pull_request": {"number": run, "base": {"ref": "main", "sha": base},
+                                  "head": {"sha": head}, **fields}}
+        number = event["pull_request"]["number"]
         event_file = self.output / "event.json"
         event_file.write_text(json.dumps(event), encoding="ascii")
+
         outputs = self.output / f"outputs-{run}"
         environment = {"GITHUB_EVENT_NAME": "pull_request", "GITHUB_EVENT_PATH": str(event_file),
                        "GITHUB_REPOSITORY": REPOSITORY, "GITHUB_SHA": head, "GITHUB_RUN_ID": str(run),
-                       "GITHUB_WORKFLOW_REF": f"{REPOSITORY}/{CI}@refs/pull/{run}/merge", "GITHUB_OUTPUT": str(outputs)}
+                       "GITHUB_WORKFLOW_REF": f"{REPOSITORY}/{CI}@refs/pull/{number}/merge",
+                       "GITHUB_OUTPUT": str(outputs)}
 
         with patch.dict(os.environ, environment, clear=True), \
                 patch("tools.release_lines.__main__.GitHub", return_value=self.api), \
@@ -78,12 +84,70 @@ class ReducedQualificationTests(unittest.TestCase):
                 patch.object(qualification.policies, "check_pr_base"):
             code = main(["pr-qualification", "--root", str(root), "--output", str(self.output)])
 
+        return code, outputs
+
+    def assert_prepared(self, code, outputs):
         self.assertEqual(0, code)
         files = dict(line.split("=", 1) for line in outputs.read_text().splitlines())
         predicate = json.loads(Path(files["predicate"]).read_bytes())
         self.assertEqual(predicate["tree"] + "\n", Path(files["subject"]).read_text())
-        self.api.record(files["predicate-type"], predicate, run)
+
+        return files["predicate-type"], predicate
+
+    def attest(self, root, base, head, run):
+        code, outputs = self.prepare(root, base, head, run, {"draft": False})
+        kind, predicate = self.assert_prepared(code, outputs)
+        self.api.record(kind, predicate, run)
+
         return predicate
+
+    def documentation_change(self):
+        repo = Repository()
+        self.addCleanup(repo.close)
+        repo.write("docs/guide.md", "New guide")
+
+        return repo, repo.commit()
+
+    def test_drafts_and_invalid_flags_leave_no_signing_inputs(self):
+        # WHY: Numeric zero compares equal to False and empty values are falsy.
+        # Only the JSON boolean false proves readiness for signing.
+        # https://docs.python.org/3/library/stdtypes.html#truth-value-testing
+        # docs/workflows/pull-requests.md#pr-attestation
+        for fields in ({"draft": True}, {}, {"draft": None}, {"draft": 0}, {"draft": "false"}, {"draft": []}):
+            with self.subTest(fields=fields):
+                # Arrange
+                repo, head = self.documentation_change()
+
+                # Act
+                with contextlib.redirect_stdout(io.StringIO()) as output, contextlib.redirect_stderr(output):
+                    code, outputs = self.prepare(repo.root, repo.base, head, 7, fields)
+
+                # Assert
+                self.assertEqual(1, code)
+                self.assertIn("pull_request.draft", output.getvalue())
+                self.assertFalse(outputs.exists())
+                self.assertEqual(["event.json"], [path.name for path in self.output.iterdir()])
+
+    def test_ready_after_draft_qualifies_the_same_commit_in_a_new_run(self):
+        # WHY: A ready transition can start a second run without a push. Keep the PR,
+        # successful gate and tested tree identical across the two events.
+        # https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#pull_request
+        # Arrange
+        repo, head = self.documentation_change()
+
+        # Act
+        with contextlib.redirect_stdout(io.StringIO()) as output, contextlib.redirect_stderr(output):
+            rejected, draft = self.prepare(repo.root, repo.base, head, 7, {"draft": True})
+            accepted, ready = self.prepare(repo.root, repo.base, head, 8, {"number": 7, "draft": False})
+
+        # Assert
+        self.assertEqual(1, rejected)
+        self.assertFalse(draft.exists())
+
+        kind, predicate = self.assert_prepared(accepted, ready)
+        self.assertEqual(attestation.PR_QUALIFICATION, kind)
+        self.assertEqual(7, predicate["pullRequest"])
+        self.assertEqual((head, "docs", 1), (predicate["headSha"], predicate["scope"], predicate["schemaVersion"]))
 
     def test_scoped_pr_outputs_feed_a_mixed_chain_and_the_release_predicate(self):
         # Arrange

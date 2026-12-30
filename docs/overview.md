@@ -185,10 +185,13 @@ version must have the major of its line.
 ```mermaid
 flowchart LR
   accTitle: Pull request
-  accDescr: A pull request computes its change scope, runs the required checks and attests the tested merge tree.
-  pr(["pull_request"]) --> scope["change-scope<br/>git diff from base to merge commit;<br/>docs only for declared paths that are no build input<br/>and no protected file type"]
+  accDescr: Drafts defer product checks. Ready runs compute scope, check the change and attest the tested merge tree.
+  incoming(["pull_request"]) --> readiness{"Draft?"}
+  readiness -- yes --> deferred["Skip CI and Dependency Review calls<br/>request cancellation of previous runs"]
+  readiness -- no --> pr["Ready for review"]
+  pr --> scope["change-scope<br/>git diff from base to merge commit;<br/>docs only for declared paths that are no build input<br/>and no protected file type"]
   pr --> lint["workflow-lint"]
-  pr --> assign["pr-assign<br/>author as assignee,<br/>not for bots or forks"]
+  incoming -- opened or reopened --> assign["pr-assign<br/>author as assignee,<br/>not for bots or forks"]
   pr --> check["release-policy-check<br/>PR base is a line of the policy on main,<br/>checkout's policy valid, toolchain fits the base line,<br/>dependabot.yml equals rendered"]
   pr --> review["dependency-review"]
   pr --> adr["decision-records<br/>docs/decisions against the Doka profile,<br/>for every scope"]
