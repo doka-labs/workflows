@@ -1,4 +1,5 @@
 import json
+import re
 import shutil
 import tempfile
 import unittest
@@ -103,8 +104,41 @@ class SiteTests(unittest.TestCase):
         config = json.loads((self.root / ".docfx" / "docfx.json").read_text(encoding="utf-8"))
         self.assertEqual(expected, result["projects"])
         self.assertEqual(expected, config["metadata"][0]["src"][0]["files"])
-        self.assertEqual(["default", "modern"], config["build"]["template"])
+        self.assertEqual(["default", "modern", "template"], config["build"]["template"])
         self.assertIn("docs/**/*.md", config["build"]["content"][0]["files"])
+
+    def test_long_menus_scroll_inside_the_window(self):
+        # WHY: Check the complete menu override in the last staged template. A later
+        # overflow shorthand can disable scrolling even if overflow-y: auto is present.
+        # https://dotnet.github.io/docfx/docs/template.html#custom-template
+        # https://developer.mozilla.org/en-US/docs/Web/CSS/Reference/Properties/overflow
+        # Arrange
+        stage = self.root / ".docfx"
+        expected = """
+        @media (min-width: 768px) {
+            body > header .navbar-nav .dropdown-menu {
+                width: max-content;
+                max-width: min(30rem, 50vw);
+                max-height: calc(100dvh - 5rem);
+                overflow-y: auto;
+                overscroll-behavior: contain;
+            }
+
+            body > header .navbar-nav .dropdown-menu .nav-link {
+                padding-top: .25rem;
+                padding-bottom: .25rem;
+            }
+        }
+        """
+
+        # Act
+        site.write(self.root, "Doka.Example", REPOSITORY, "v1.2.0")
+
+        # Assert
+        template = json.loads((stage / "docfx.json").read_text(encoding="utf-8"))["build"]["template"][-1]
+        styles = (stage / template / "public" / "main.css").read_text(encoding="utf-8")
+        rules = re.sub(r"/\*.*?\*/", " ", styles, flags=re.DOTALL)
+        self.assertEqual(expected.split(), rules.split())
 
     def test_package_id_in_the_project_file_selects_the_project(self):
         # Arrange

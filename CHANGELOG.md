@@ -13,7 +13,7 @@ entries stay under Unreleased.
 
 ## [Unreleased]
 
-## [0.16.0] - 2026-12-29
+## [0.16.0] - 2026-12-30
 
 ### Changed
 
@@ -26,6 +26,12 @@ entries stay under Unreleased.
   a push. Converting back to draft requests cancellation. [Migrate both
   callers](docs/guides/adopt-the-workflows.md#deferring-product-ci-for-drafts)
   on the existing pin before upgrading to v0.16.0.
+
+### Fixed
+
+- Long navigation menus of the DocFX site scroll inside the window and take
+  the width of their titles. Before, entries below the window edge could not
+  be reached. A site changes with its next release on the new pin.
 
 ## [0.15.1] - 2026-12-29
 

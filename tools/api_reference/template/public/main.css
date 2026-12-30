@@ -1,0 +1,30 @@
+/* WHY: DocFX 2.82.0 makes its 60px header sticky at Bootstrap's md breakpoint.
+   Below md the page already scrolls the expanded navigation into view.
+   https://github.com/dotnet/docfx/blob/313077c44426d596596696a799f0d672bf347920/templates/modern/src/layout.scss#L8-L50
+   https://github.com/dotnet/docfx/blob/313077c44426d596596696a799f0d672bf347920/templates/modern/src/nav.scss#L47-L99
+   https://getbootstrap.com/docs/5.3/layout/breakpoints/#available-breakpoints */
+@media (min-width: 768px) {
+  body > header .navbar-nav .dropdown-menu {
+    /* WHY: Size the menu to its titles to avoid wrapping short entries. We limit long
+       lines to 30rem and leave at least half the viewport for the rest of the page.
+       https://developer.mozilla.org/en-US/docs/Web/CSS/Reference/Values/max-content */
+    width: max-content;
+    max-width: min(30rem, 50vw);
+
+    /* WHY: Reserve 5rem (80px at the default 16px root size) for the header and a
+       gap below the menu. Keep the last link reachable as the visible viewport
+       changes and prevent scrolling the page when the menu reaches either end.
+       https://developer.mozilla.org/en-US/docs/Web/CSS/Reference/Values/length#relative_length_units_based_on_viewport
+       https://developer.mozilla.org/en-US/docs/Web/CSS/Reference/Properties/overscroll-behavior */
+    max-height: calc(100dvh - 5rem);
+    overflow-y: auto;
+    overscroll-behavior: contain;
+  }
+
+  /* WHY: Fit more entries in a short window while leaving space between links.
+     Keep the spacing of the top-level navigation unchanged. */
+  body > header .navbar-nav .dropdown-menu .nav-link {
+    padding-top: .25rem;
+    padding-bottom: .25rem;
+  }
+}
